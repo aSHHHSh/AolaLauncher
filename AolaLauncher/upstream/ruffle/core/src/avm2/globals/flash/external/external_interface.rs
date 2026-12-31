@@ -25,8 +25,18 @@ pub fn call<'gc>(
     Ok(result.into_avm2(activation.context))
 }
 
+fn available(activation: &Activation<'_, '_>) -> bool {
+    // On iOS the provider carries the login session. Check the actual owner
+    // of the calling bytecode before only the root URL remains in the provider.
+    activation.context.external_interface.available()
+        && (!cfg!(target_os = "ios")
+            || activation.caller_movie().is_some_and(|caller| {
+                crate::tag_utils::SwfMovie::ptr_eq(&caller, activation.context.root_swf)
+            }))
+}
+
 fn check_available<'gc>(activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
-    if !activation.context.external_interface.available() {
+    if !available(activation) {
         return Err(make_error_2067(activation));
     }
     Ok(())
@@ -37,7 +47,7 @@ pub fn get_available<'gc>(
     _this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(activation.context.external_interface.available().into())
+    Ok(available(activation).into())
 }
 
 pub fn add_callback<'gc>(

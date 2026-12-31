@@ -35,12 +35,18 @@ pub fn create_class<'gc>(
     class
 }
 
+// The iOS login bridge is for the AVM2 bootstrap movie only. Legacy clips
+// loaded by that movie must not inherit access to its web session.
+fn available(activation: &Activation<'_, '_>) -> bool {
+    !cfg!(target_os = "ios") && activation.context.external_interface.available()
+}
+
 pub fn get_available<'gc>(
     activation: &mut Activation<'_, 'gc>,
     _this: Object<'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(activation.context.external_interface.available().into())
+    Ok(available(activation).into())
 }
 
 pub fn add_callback<'gc>(
@@ -48,7 +54,7 @@ pub fn add_callback<'gc>(
     _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if !activation.context.external_interface.available() || args.len() < 3 {
+    if !available(activation) || args.len() < 3 {
         return Ok(false.into());
     }
 
@@ -75,7 +81,7 @@ pub fn call<'gc>(
     _this: Object<'gc>,
     args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    if !activation.context.external_interface.available() {
+    if !available(activation) {
         return Ok(Value::Null);
     }
 

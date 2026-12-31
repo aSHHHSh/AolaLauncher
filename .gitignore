@@ -35,3 +35,15 @@ cfg.tmp
 *.jks
 *.apk
 /AolaLauncherAndroid/android-app/app/src/main/assets/bench_motion.swf
+
+# iOS (XcodeGen project, local signing and build products)
+/AolaLauncherIOS/Engine/target/
+/AolaLauncherIOS/XingQi.xcodeproj/
+/AolaLauncherIOS/build/
+/AolaLauncherIOS/DerivedData/
+/AolaLauncherIOS/**/*.xcuserstate
+/AolaLauncherIOS/**/*.p12
+/AolaLauncherIOS/**/*.p8
+/AolaLauncherIOS/**/*.mobileprovision
+/AolaLauncherIOS/**/*.ipa
+/AolaLauncherIOS/**/*.xcarchive/

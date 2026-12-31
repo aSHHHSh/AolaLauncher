@@ -12,7 +12,13 @@
 
 ## 这个版本改了什么
 
-本仓库从 [星启 v0.6.0 的源码](https://github.com/LXE-nn/AolaLauncher/tree/b2c7e30ca3ad5cc64b0337c4440d465ca32d3914) 分支维护。当前维护 **Windows 桌面端** 和 **Android ARM64** 两个版本。这里是独立的社区项目，与百田无关，也不是 MyPro 官方源码。
+本仓库从 [星启 v0.6.0 的源码](https://github.com/LXE-nn/AolaLauncher/tree/b2c7e30ca3ad5cc64b0337c4440d465ca32d3914) 分支维护。当前维护 **Windows 桌面端** 和 **Android ARM64**，并开展 **iOS / iPadOS 移植**。这里是独立的社区项目，与百田无关，也不是 MyPro 官方源码。
+
+### iPhone 与 iPad（开发中）
+
+首版采用 UIKit 和 Metal，复用仓库内的 Ruffle 引擎。默认提供无需账号的离线体验，在线登录需获得百田授权后再联调。目前没有已发布的 TestFlight 安装链接。计划免费提供，不设付费解锁。
+
+[查看 iOS 构建步骤、测试范围与 TestFlight 发布说明](AolaLauncherIOS/README.md)
 
 ### Android ARM64
 

@@ -1,0 +1,66 @@
+name: XingQi
+options:
+  developmentLanguage: zh-Hans
+  deploymentTarget:
+    iOS: "16.0"
+
+targets:
+  XingQi:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.XingQi
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        ARCHS: arm64
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Engine/include/XingQi.h
+        # Set XINGQI_ONLINE to YES only for authorized builds.
+        XINGQI_ONLINE: "NO"
+        XINGQI_SWIFT_NO: ""
+        XINGQI_SWIFT_YES: XINGQI_ONLINE
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(XINGQI_SWIFT_$(XINGQI_ONLINE))"
+        # Cargo reads the shared Ruffle tree and writes its own dependency cache.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        OTHER_LDFLAGS: '$(inherited) "$(DERIVED_FILE_DIR)/libxingqi_ios.a" -lobjc -liconv -lc++'
+    dependencies:
+      - sdk: Foundation.framework
+      - sdk: CoreFoundation.framework
+      - sdk: UIKit.framework
+      - sdk: WebKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: Metal.framework
+      - sdk: IOSurface.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreAudio.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+    preBuildScripts:
+      - name: Build Rust engine
+        script: /bin/bash "$SRCROOT/Scripts/build-engine.sh"
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/libxingqi_ios.a
+
+schemes:
+  XingQi:
+    build:
+      targets:
+        XingQi: all
+    run:
+      config: Debug
+    archive:
+      config: Release
