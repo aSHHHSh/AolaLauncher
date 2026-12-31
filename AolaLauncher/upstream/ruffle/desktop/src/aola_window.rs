@@ -62,12 +62,14 @@ pub const SPEED_PRESETS: [(u16, &str); 7] = [
     (400, "4.0x"),
 ];
 
-/// Super-resolution shader modes (`0` = off, `1` = FSR RCAS, `2` = Anime4K f32, `3` = Anime4K Strong).
-pub const SUPER_RES_PRESETS: [(u8, &str, &str); 4] = [
+/// Keep IDs 0–3 compatible with existing profiles. Only FSR 1 changes the source size.
+pub const FSR1_MODE: u8 = 4;
+pub const SUPER_RES_PRESETS: [(u8, &str, &str); 5] = [
     (0, "关闭", "超分 关"),
-    (1, "AMD FSR 锐化", "超分 FSR"),
-    (2, "Anime4K 动漫超分 (海报推荐)", "超分 Anime4K"),
-    (3, "Anime4K 强力超分", "超分 Anime4K+"),
+    (1, "RCAS 锐化", "RCAS 锐化"),
+    (2, "Anime4K", "超分 Anime4K"),
+    (3, "Anime4K 强力", "超分 Anime4K+"),
+    (FSR1_MODE, "FSR 1 质量 (1.5×)", "FSR 1 质量"),
 ];
 
 thread_local! {
@@ -76,7 +78,8 @@ thread_local! {
     static PREFS_LOADED: Cell<bool> = const { Cell::new(false) };
     static RENDER_SCALE: Cell<u16> = const { Cell::new(100) };
     static SUPER_RES_MODE: Cell<u8> = const { Cell::new(1) };
-    // Keep the saved user preference independent of the optional DX12 test entry.
+    // Test entries override only this session. save_prefs always writes the saved choices.
+    static SESSION_FSR1: Cell<bool> = const { Cell::new(false) };
     static SESSION_FPS: Cell<Option<u16>> = const { Cell::new(None) };
     static TARGET_FPS: Cell<u16> = const { Cell::new(0) };
     static SPEED_PERCENT: Cell<u16> = const { Cell::new(100) };
@@ -99,6 +102,7 @@ pub fn init_prefs() {
         return;
     }
     PREFS_LOADED.set(true);
+    SESSION_FSR1.set(std::env::var_os("XINGQI_SESSION_FSR1").is_some_and(|v| v == "1"));
     if std::env::var_os("XINGQI_SESSION_FPS").is_some_and(|v| v == "60") {
         SESSION_FPS.set(Some(60));
     }
@@ -130,7 +134,7 @@ pub fn init_prefs() {
             }
             "super_res" => {
                 if let Ok(mode) = val.parse::<u8>()
-                    && mode <= 3
+                    && mode <= FSR1_MODE
                 {
                     SUPER_RES_MODE.set(mode);
                 }
@@ -269,12 +273,17 @@ pub fn set_muted(muted: bool) {
 
 pub fn super_res_mode() -> u8 {
     init_prefs();
-    SUPER_RES_MODE.get()
+    if SESSION_FSR1.get() {
+        FSR1_MODE
+    } else {
+        SUPER_RES_MODE.get()
+    }
 }
 
 pub fn set_super_res_mode(mode: u8) {
     init_prefs();
-    if mode <= 3 {
+    if mode <= FSR1_MODE {
+        SESSION_FSR1.set(false);
         SUPER_RES_MODE.set(mode);
         save_prefs();
     }
@@ -282,15 +291,12 @@ pub fn set_super_res_mode(mode: u8) {
 
 #[allow(dead_code)]
 pub fn spatial_scale() -> bool {
-    init_prefs();
-    SUPER_RES_MODE.get() != 0
+    super_res_mode() != 0
 }
 
 #[allow(dead_code)]
 pub fn set_spatial_scale(active: bool) {
-    init_prefs();
-    SUPER_RES_MODE.set(if active { 1 } else { 0 });
-    save_prefs();
+    set_super_res_mode(u8::from(active));
 }
 
 pub fn set_render_scale(scale: u16) {
@@ -305,9 +311,16 @@ pub fn render_scale(width: u32, height: u32) -> f64 {
     if !enabled() {
         return 1.0;
     }
-    init_prefs();
-    (f64::from(RENDER_SCALE.get()) / 100.0)
-        .min(4096.0 / f64::from(width.max(height).max(1)))
+    configured_render_scale(width, height)
+}
+
+fn configured_render_scale(width: u32, height: u32) -> f64 {
+    let scale = if super_res_mode() == FSR1_MODE {
+        2.0 / 3.0
+    } else {
+        f64::from(RENDER_SCALE.get()) / 100.0
+    };
+    scale.min(4096.0 / f64::from(width.max(height).max(1)))
 }
 
 pub fn target_fps() -> u16 {
@@ -765,6 +778,34 @@ pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
         });
 }
 
+pub fn show_image_controls(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
+    let current = super_res_mode();
+    let scale = RENDER_SCALE.get();
+    ui.label("画面处理");
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label, _) in SUPER_RES_PRESETS {
+            if ui.selectable_label(mode == current, label).clicked() {
+                let _ = events.send_event(RuffleEvent::AolaSuperRes(mode));
+            }
+        }
+    });
+    if current == FSR1_MODE {
+        ui.weak(format!("内部宽高按 2/3 渲染，经 EASU 放大、RCAS 锐化。切回其他模式恢复 {scale}%。"));
+        if SESSION_FSR1.get() {
+            ui.label("仅本次启用 FSR 1。点击上方画面处理选项可保存选择。");
+        }
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("内部渲染比例");
+            for pct in [75, 100, 150, 200] {
+                if ui.selectable_label(pct == scale, format!("{pct}%")).clicked() {
+                    let _ = events.send_event(RuffleEvent::AolaRenderScale(pct));
+                }
+            }
+        });
+    }
+}
+
 pub fn show_super_res_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
     if !enabled() {
         return;
@@ -904,6 +945,31 @@ pub fn apply_scale(window: &Window, scale: u16, menu_height: f64) -> Option<Phys
     let size = centered_size(window, menu_height);
     let _ = window.request_inner_size(size);
     Some(size)
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn temporary_fsr_preserves_each_saved_filter_and_scale() {
+        PREFS_LOADED.set(true); // Never load or write the player's profile in this test.
+        for mode in 0..FSR1_MODE {
+            SUPER_RES_MODE.set(mode);
+            for scale in [75, 100, 150, 200] {
+                RENDER_SCALE.set(scale);
+                SESSION_FSR1.set(true);
+                assert_eq!(super_res_mode(), FSR1_MODE);
+                assert_eq!(configured_render_scale(1440, 840), 2.0 / 3.0);
+                assert_eq!(configured_render_scale(8192, 4608), 0.5);
+                SESSION_FSR1.set(false);
+                assert_eq!(super_res_mode(), mode);
+                assert_eq!(configured_render_scale(1440, 840), f64::from(scale) / 100.0);
+            }
+        }
+        SUPER_RES_MODE.set(FSR1_MODE);
+        assert_eq!(configured_render_scale(1440, 840), 2.0 / 3.0);
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ use super::dialogs::export_bundle_dialog::ExportBundleDialogConfiguration;
 use super::{DialogDescriptor, FilePicker};
 use crate::backends::DesktopUiBackend;
 use crate::custom_event::RuffleEvent;
-use crate::gui::movie::{MovieView, MovieViewRenderer, movie_top_px};
+use crate::gui::movie::{FsrTarget, MovieView, MovieViewRenderer, movie_top_px};
 use crate::gui::theme::ThemeController;
 use crate::gui::RuffleGui;
 use crate::player::{LaunchOptions, PlayerController};
@@ -93,6 +93,20 @@ mod viewport_tests {
     }
 
     #[test]
+    fn fsr_uses_output_edges_even_when_adjacent_widths_share_a_texture_size() {
+        let top = movie_top_px(true, 115.0 / 96.0);
+        for width in [961, 962] {
+            let view = MovieViewport::new(width, 592, top, |_, _| 2.0 / 3.0);
+            assert_eq!((view.texture_width, view.texture_height), (641, 375));
+            assert_eq!((view.width, view.height), (width, 563));
+            assert_eq!(view.to_movie(0.0, 29.0), (0.0, 0.0));
+            let (x, y) = view.to_window(641.0, 375.0);
+            assert!((x - f64::from(width)).abs() < 1e-9);
+            assert!((y - 592.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn pointer_and_ime_round_trip_at_fractional_scales() {
         for (w, h, scale) in [(961, 563, 0.75), (961, 563, 1.5), (5120, 2881, 4096.0 / 5120.0)] {
             let view = MovieViewport::new(w, h, 0, |_, _| scale);
@@ -126,6 +140,7 @@ pub struct GuiController {
     surface_format: wgpu::TextureFormat,
     present_mode: wgpu::PresentMode,
     movie_view_renderer: Arc<MovieViewRenderer>,
+    fsr_target: Option<FsrTarget>,
     // Note that `window.get_inner_size` can change at any point on x11, even between two lines of code.
     // Use this instead.
     size: PhysicalSize<u32>,
@@ -294,6 +309,7 @@ impl GuiController {
             surface_format,
             present_mode,
             movie_view_renderer,
+            fsr_target: None,
             size,
             appearance_window: false,
             no_gui,
@@ -663,6 +679,21 @@ impl GuiController {
             None
         };
 
+        let mode = crate::aola_window::super_res_mode();
+        let upscale = (mode == crate::aola_window::FSR1_MODE)
+            .then(|| self.movie_viewport(self.size))
+            .filter(|viewport| viewport.render_scale < 1.0);
+        if let (Some(movie), Some(viewport)) = (movie_view, upscale) {
+            movie.upscale(
+                &self.descriptors.device,
+                &mut encoder,
+                &mut self.fsr_target,
+                (viewport.width, viewport.height),
+            );
+        } else {
+            self.fsr_target = None;
+        }
+
         {
             let surface_view = surface_texture.texture.create_view(&Default::default());
 
@@ -683,7 +714,7 @@ impl GuiController {
                 .forget_lifetime();
 
             if let Some(movie_view) = movie_view {
-                movie_view.render(&self.movie_view_renderer, &mut render_pass);
+                movie_view.render(mode, self.fsr_target.as_ref(), &mut render_pass);
             }
 
             self.egui_renderer

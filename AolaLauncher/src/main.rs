@@ -6,7 +6,7 @@ mod entry;
 mod recording;
 use std::io::{BufRead, BufReader, Write};
 
-use std::{env, error::Error, fs, path::PathBuf, process::{Command, ExitCode, Stdio}};
+use std::{env, error::Error, ffi::OsString, fs, path::PathBuf, process::{Command, ExitCode, Stdio}};
 
 const LOGIN_PAGE: &str = "https://account.100bt.com/game/auth/login.html?gameName=aola&redirect=https%3A%2F%2Faola.100bt.com%2Fplay%2Fplay.html%3FwebLogin_src%3D%26webLogin_site%3D&action=login&platform=100bt&showReturn=false";
 
@@ -31,13 +31,23 @@ fn name_launcher_console() {
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchMode {
+    Default,
+    Dx12At60,
+    Dx12At60Fsr1,
+}
+
+fn split_launch_mode(args: &[OsString]) -> (LaunchMode, &[OsString]) {
+    match args {
+        [flag, rest @ ..] if flag == "--dx12-60" => (LaunchMode::Dx12At60, rest),
+        [flag, rest @ ..] if flag == "--dx12-60-fsr1" => (LaunchMode::Dx12At60Fsr1, rest),
+        rest => (LaunchMode::Default, rest),
+    }
+}
+
+fn run(mode: LaunchMode, args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let bin = env::current_exe()?.parent().ok_or("找不到程序目录")?.join("ruffle_desktop.exe");
-    let (dx12_60, args) = match args.as_slice() {
-        [flag, rest @ ..] if flag == "--dx12-60" => (true, rest),
-        rest => (false, rest),
-    };
     match args {
         [cmd, file, rest @ ..] if cmd == "replay" => {
             let selected = match rest {
@@ -129,7 +139,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 filter.to_owned()
             };
             let mut player = Command::new(bin);
-            configure_player(&mut player, dx12_60);
+            configure_player(&mut player, mode);
             player.env("AOLA_LOGIN_STAGE_LOG",&log).env("AOLA_START_URL",&movie)
                 .env("AOLA_START_FILE",&file)
                 .env_remove("AOLA_SESSION_STDIN")
@@ -156,7 +166,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             fs::create_dir_all(&run)?;
             let log = fs::File::create(run.join("ruffle.log"))?;
             let mut player = Command::new(bin);
-            configure_player(&mut player, dx12_60);
+            configure_player(&mut player, mode);
             player
                 .env("AOLA_LOCAL_UI", "1")
                 .env("AOLA_LOGIN_STAGE_LOG", run.join("stages.log"))
@@ -169,7 +179,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .stdout(log.try_clone()?).stderr(log)
                 .spawn()?;
         }
-        _ => return Err("用法：aola-launcher [play 本地.swf | replay 战斗快照.json]".into()),
+        _ => return Err("用法：xingqi-launcher [--dx12-60 | --dx12-60-fsr1] [play 本地.swf | replay 战斗快照.json]".into()),
     }
     Ok(())
 }
@@ -178,7 +188,7 @@ fn memory_probe_enabled() -> bool {
     env::var_os("AOLA_MEMORY_PROBE").is_some_and(|value| value == "1")
 }
 
-fn configure_player(player: &mut Command, dx12_60: bool) {
+fn configure_player(player: &mut Command, mode: LaunchMode) {
     if cfg!(windows) && env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
         player.env("MIMALLOC_PURGE_DELAY", "0");
     }
@@ -191,8 +201,11 @@ fn configure_player(player: &mut Command, dx12_60: bool) {
             player.env(key, value);
         }
     }
-    if dx12_60 {
+    if matches!(mode, LaunchMode::Dx12At60 | LaunchMode::Dx12At60Fsr1) {
         player.args(["--graphics", "dx12"]).env("XINGQI_SESSION_FPS", "60");
+        if mode == LaunchMode::Dx12At60Fsr1 {
+            player.env("XINGQI_SESSION_FSR1", "1");
+        }
     } else if memory_probe_enabled() {
         if let Some(backend) = env::var("AOLA_DIAGNOSTIC_GRAPHICS").ok()
             .filter(|backend| matches!(backend.as_str(), "dx12" | "vulkan" | "gl"))
@@ -207,20 +220,48 @@ mod session_tests {
     use super::*;
 
     #[test]
-    fn dx12_session_has_an_explicit_backend_and_a_temporary_display_target() {
+    fn dx12_sessions_only_enable_fsr1_with_the_explicit_flag() {
+        for (flag, fsr1) in [("--dx12-60", false), ("--dx12-60-fsr1", true)] {
+            let args = [OsString::from(flag)];
+            let (mode, rest) = split_launch_mode(&args);
+            assert!(rest.is_empty());
+            let mut player = Command::new("ruffle_desktop.exe");
+            configure_player(&mut player, mode);
+            assert!(player.get_args().eq(["--graphics", "dx12"]));
+            assert!(player.get_envs().any(|(k, v)| k == "XINGQI_SESSION_FPS" && v.is_some_and(|v| v == "60")));
+            let fsr = player.get_envs().find(|(k, _)| *k == "XINGQI_SESSION_FSR1");
+            assert_eq!(fsr.and_then(|(_, v)| v).and_then(|v| v.to_str()), fsr1.then_some("1"));
+        }
+    }
+
+    #[test]
+    fn offline_play_keeps_its_arguments_and_normal_launch_has_no_overrides() {
+        let args = ["--dx12-60-fsr1", "play", "本地 文件.swf"].map(OsString::from);
+        let (mode, rest) = split_launch_mode(&args);
+        assert_eq!(mode, LaunchMode::Dx12At60Fsr1);
+        assert_eq!(rest, &args[1..]);
+        let (mode, original) = split_launch_mode(rest);
+        assert_eq!(mode, LaunchMode::Default);
+        assert_eq!(original, rest);
+        assert_eq!(split_launch_mode(&[]).0, LaunchMode::Default);
         let mut player = Command::new("ruffle_desktop.exe");
-        configure_player(&mut player, true);
-        assert!(player.get_args().eq(["--graphics", "dx12"]));
-        assert!(player.get_envs().any(|(k, v)| k == "XINGQI_SESSION_FPS" && v.is_some_and(|v| v == "60")));
+        configure_player(&mut player, mode);
+        assert!(!player.get_envs().any(|(k, _)| k == "XINGQI_SESSION_FPS" || k == "XINGQI_SESSION_FSR1"));
     }
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let (mode, args) = split_launch_mode(&args);
+    match run(mode, args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => { eprintln!("{e}"); if env::args_os().len()==1 || env::args_os().nth(1).is_some_and(|v| v=="--dx12-60") {
-            eprintln!("请检查网络，按回车关闭后重新双击启动器重试。");
-            let _=std::io::stdin().read_line(&mut String::new());
-        } ExitCode::FAILURE }
+        Err(e) => {
+            eprintln!("{e}");
+            if args.is_empty() || mode != LaunchMode::Default {
+                eprintln!("请检查网络，按回车关闭后重新双击启动器重试。");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+            ExitCode::FAILURE
+        }
     }
 }

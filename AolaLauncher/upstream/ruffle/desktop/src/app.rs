@@ -683,6 +683,25 @@ impl MainWindow {
         self.next_frame_time = next_wakeup;
     }
 
+    fn refresh_movie_viewport(&mut self) {
+        let size = self.gui.window().inner_size();
+        if size.width == 0 || size.height == 0 {
+            return; // Restoring the window will update the viewport.
+        }
+        if let Some(mut player) = self.player.get() {
+            let old = player.viewport_dimensions();
+            let new = self.gui.render_dimensions(size);
+            // Switching between filters at the same scale needs only a new blit.
+            if (old.width, old.height, old.scale_factor) != (new.width, new.height, new.scale_factor) {
+                player.set_viewport_dimensions(new);
+                // The F1 panel can have focus. Populate the new texture even under the background cap.
+                self.movie_render_due = true;
+            }
+        }
+        self.sync_ime_cursor_area();
+        self.gui.window().request_redraw();
+    }
+
     fn sync_ime_cursor_area(&self) {
         if let Some(player) = self.player.get()
             && let Some((x, y, w, h)) = player.ime_cursor_area()
@@ -971,12 +990,11 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
             (Some(main_window), RuffleEvent::AolaRenderScale(scale)) => {
                 crate::aola_window::set_render_scale(scale);
-                let size = main_window.gui.window().inner_size();
-                main_window.window_event(event_loop, WindowEvent::Resized(size));
+                main_window.refresh_movie_viewport();
             }
             (Some(main_window), RuffleEvent::AolaSpatialScale(active)) => {
                 crate::aola_window::set_spatial_scale(active);
-                main_window.gui.window().request_redraw();
+                main_window.refresh_movie_viewport();
             }
             (Some(main_window), RuffleEvent::AolaPanel) => {
                 let now = std::time::Instant::now();
@@ -1076,7 +1094,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
             (Some(main_window), RuffleEvent::AolaSuperRes(mode)) => {
                 crate::aola_window::set_super_res_mode(mode);
-                main_window.gui.window().request_redraw();
+                main_window.refresh_movie_viewport();
             }
 
             (Some(main_window), RuffleEvent::AolaReload) => {

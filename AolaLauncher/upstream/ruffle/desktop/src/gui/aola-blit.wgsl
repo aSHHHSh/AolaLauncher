@@ -1,7 +1,7 @@
 // Pure-f32 GPU Super-Resolution Blit Shader for Aola Star (RTX 5060 / Vulkan safe)
 // sr_mode:
 //   0u = Off (native 1:1 blit)
-//   1u = AMD FSR 1.0 RCAS (sharpness = 0.85, crisp 1px contrast recovery)
+//   1u = RCAS (gain 0.65), standalone or after fsr1-easu.wgsl. See FSR-LICENSE.txt.
 //   2u = Anime4K f32 GPU 超分 (ThinLines + DarkenLines + RCAS — ideal for 960x560 static/dynamic posters!)
 //   3u = Anime4K f32 强力超分 (Strong ThinLines + DarkenLines + RCAS)
 
