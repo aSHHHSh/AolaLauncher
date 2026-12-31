@@ -12,13 +12,15 @@ function Invoke-Checked($File, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$File failed ($LASTEXITCODE)" }
 }
 $ruffle = Join-Path $PSScriptRoot 'upstream/ruffle'
-if (!(Test-Path "$ruffle/desktop/Cargo.toml")) { throw '需要先准备 Ruffle 源码和子模块。' }
+# Verify bundled sources before creating build artifacts.
+& "$PSScriptRoot/desktop/install.ps1"
+if (!(Test-Path -LiteralPath "$PSScriptRoot/workshop/demo.zip" -PathType Leaf)) {
+    throw '缺少改模工坊示例包 workshop/demo.zip，请从当前项目的相同版本补齐。'
+}
 $revision = (Get-Content -Raw ruffle-revision.txt).Trim()
 if (Test-Path (Join-Path $ruffle '.git')) {
     $actual = git -C $ruffle rev-parse HEAD
     if ($LASTEXITCODE -ne 0 -or $actual -ne $revision) { throw 'Ruffle 版本与 ruffle-revision.txt 不符。' }
-} else {
-    Write-Warning "upstream/ruffle 缺少 .git 目录，跳过 git HEAD 与 $revision 的校验。"
 }
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:CARGO_INCREMENTAL = '0'
@@ -35,11 +37,6 @@ try {
 }
 $env:AOLA_ICON_RES = Join-Path $PSScriptRoot 'target/aola-icon.res'
 $env:AOLA_SKIP_WINRES = '1'
-# This source distribution already contains the integrated player. Reapplying the
-# legacy text substitutions can fail or overwrite the newer in-tree modules.
-if (!(Test-Path -LiteralPath "$ruffle/core/src/aola_battle_bg.rs")) {
-    & "$PSScriptRoot/desktop/install.ps1"
-}
 $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target'
 Invoke-Checked cargo @('test','--locked')
 $profileArgs = @()

@@ -60,10 +60,10 @@ impl<'gc> MorphShape<'gc> {
         Self(Gc::new(gc_context, (*self.0).clone()))
     }
 
-    pub fn evict_idle_gpu_resources(self, current_frame: u64, idle_frames: u64) -> usize {
+    pub fn evict_idle_gpu_resources(self, now_ms: u64, idle_ms: u64) -> usize {
         let shared = self.0.shared.get();
-        let last_used = shared.last_used_frame.get();
-        if last_used == 0 || current_frame.saturating_sub(last_used) < idle_frames {
+        let last_used = shared.last_used_ms.get();
+        if last_used == 0 || now_ms.saturating_sub(last_used) < idle_ms {
             return 0;
         }
         let mut frames = shared.frames.borrow_mut();
@@ -226,7 +226,7 @@ pub struct MorphShapeShared<'gc> {
     frames: RefCell<fnv::FnvHashMap<u16, Frame>>,
 
     #[collect(require_static)]
-    last_used_frame: Cell<u64>,
+    last_used_ms: Cell<u64>,
 }
 
 impl<'gc> MorphShapeShared<'gc> {
@@ -242,7 +242,7 @@ impl<'gc> MorphShapeShared<'gc> {
             start_edge_bounds: swf_tag.start.edge_bounds,
             source: (tag_slice, version),
             frames: RefCell::new(fnv::FnvHashMap::default()),
-            last_used_frame: Cell::new(0),
+            last_used_ms: Cell::new(0),
             movie,
         }
     }
@@ -261,8 +261,8 @@ impl<'gc> MorphShapeShared<'gc> {
     /// Retrieves the `ShapeHandle` for the given ratio.
     /// Lazily initializes and tessellates the shape if it does not yet exist.
     fn get_shape(&self, context: &mut RenderContext<'_, 'gc>, ratio: u16) -> ShapeHandle {
-        self.last_used_frame
-            .set(crate::aola_display_cache::current_frame());
+        self.last_used_ms
+            .set(crate::aola_display_cache::current_ms());
         let mut frame = self.get_frame(ratio);
         if let Some(handle) = frame.shape_handle.clone() {
             handle

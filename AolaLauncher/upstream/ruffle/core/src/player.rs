@@ -395,6 +395,7 @@ pub struct Player {
 
     /// The instant at which the SWF was launched.
     start_time: Instant,
+    idle_sweep: crate::aola_display_cache::IdleSweep,
     script_clock: crate::aola_motion_interp::ScriptClock,
 
     /// Monotonic local game clock in milliseconds (scaled by game speed multiplier).
@@ -646,8 +647,6 @@ impl Player {
         );
     }
 
-    /// Reclaim idle GPU/CPU resources (meshes, decoded bitmap handles, verified AVM2
-    /// bytecode, font caches) and advance or finish GC collection.
     /// Returns the viewport-pixel bounding rectangle `(x, y, width, height)` of the currently
     /// focused `EditText` (if any), so the desktop host can align the OS IME candidate popup.
     pub fn ime_cursor_area(&self) -> Option<(f64, f64, f64, f64)> {
@@ -664,15 +663,24 @@ impl Player {
         })
     }
 
+    /// The Android engine owns the script arena. Only its emergency trim uses this.
+    #[cfg(target_os = "android")]
+    pub fn reclaim_emergency_scripts(&mut self) {
+        let now = crate::aola_display_cache::sample_clock();
+        self.enter_arena_mut(|mc, data, _| {
+            data.avm2.evict_idle_verified_methods(mc, now, 6_000);
+            data.library.evict_idle_gpu_resources(mc, now, 6_000);
+        });
+    }
+
+    /// Explicit or pressure-triggered full reclaim, separate from incremental maintenance.
     pub fn run_memory_reclaim(
         &mut self,
         aggressive: bool,
     ) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) {
         let reclaim_start = std::time::Instant::now();
-        let frame_now = crate::aola_display_cache::current_frame();
-        // Only evict genuinely cold resources (60s+ idle in normal mode) so active UI/battle
-        // textures, meshes, and verified AVM2 methods are NEVER thrashing mid-gameplay.
-        let idle_frames = if aggressive { 360 } else { 1800 };
+        let now_ms = crate::aola_display_cache::sample_clock();
+        let idle_ms = if aggressive { 6_000 } else { 30_000 };
         let (spine_gpu_evicted, _spine_assets_evicted) =
             crate::aola_spine::evict_idle_caches(aggressive);
         let (
@@ -687,12 +695,12 @@ impl Player {
             let mut data = root.data.borrow_mut(mc);
             let (m, b) = data
                 .library
-                .evict_idle_gpu_resources(mc, frame_now, idle_frames);
+                .evict_idle_gpu_resources(mc, now_ms, idle_ms);
             // Only evict verified AVM2 bytecode under true emergency memory pressure;
             // otherwise re-verifying thousands of hot methods causes 150-200ms stutter.
             let (vm, vb) = if aggressive {
                 data.avm2
-                    .evict_idle_verified_methods(mc, frame_now, idle_frames)
+                    .evict_idle_verified_methods(mc, now_ms, idle_ms)
             } else {
                 (0, 0)
             };
@@ -769,6 +777,7 @@ impl Player {
     }
 
     pub fn tick(&mut self, dt: FloatDuration) {
+        crate::aola_display_cache::sample_clock();
         if tracing::enabled!(target: "aola_memory", tracing::Level::INFO) {
             thread_local! {
                 static LAST_MEMORY_SAMPLE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
@@ -2381,7 +2390,7 @@ impl Player {
         let render_us = t_render.elapsed().as_micros() as u64;
         let (tick_us, preload_us, avm2_us, post_cb_us) =
             AOLA_LAST_TICK_US.with(|c| c.replace((0, 0, 0, 0)));
-        let (bmd_us, bmd_cnt, spine_us) = crate::aola_h5_pet::take_frame_perf_counters();
+        let stats = crate::aola_h5_pet::take_frame_stats();
         let total_us = tick_us.saturating_add(render_us);
         if total_us >= 25_000 && tracing::enabled!(target: "aola_perf", tracing::Level::INFO) {
             thread_local! {
@@ -2397,10 +2406,12 @@ impl Player {
                 }
             });
             if should_log {
-                let (bmd_draw_us, bmd_draws, mc_skip_us, mc_skips, avm2_calls) =
-                    crate::aola_h5_pet::take_frame_avm2_breakdown();
-                let (enter_us, construct_us, scripts_us, goto_us, goto_cnt, orphans) =
-                    crate::aola_h5_pet::take_frame_phase_breakdown();
+                let crate::aola_h5_pet::FrameStats {
+                    decode_us: bmd_us, decodes: bmd_cnt, spine_us,
+                    draw_us: bmd_draw_us, draws: bmd_draws,
+                    skip_us: mc_skip_us, skips: mc_skips, calls: avm2_calls,
+                    enter_us, construct_us, scripts_us, goto_us, gotos: goto_cnt, orphans,
+                } = stats;
                 let other_tick_us = tick_us
                     .saturating_sub(preload_us)
                     .saturating_sub(avm2_us)
@@ -2430,13 +2441,7 @@ impl Player {
                     spine_ms = format_args!("{:.1}", spine_us as f64 / 1000.0),
                     "slow frame"
                 );
-            } else {
-                let _ = crate::aola_h5_pet::take_frame_avm2_breakdown();
-                let _ = crate::aola_h5_pet::take_frame_phase_breakdown();
             }
-        } else {
-            let _ = crate::aola_h5_pet::take_frame_avm2_breakdown();
-            let _ = crate::aola_h5_pet::take_frame_phase_breakdown();
         }
     }
 
@@ -2499,26 +2504,12 @@ impl Player {
             let commands = render_context.commands;
 
             gc_root.library.sweep_font_caches();
-            let frame_now = crate::aola_display_cache::current_frame();
-            if DRAW_FRAME && frame_now > 0 && frame_now % 60 == 0 {
-                let (evicted_meshes, evicted_bitmaps) =
-                    gc_root.library.evict_idle_gpu_resources(gc_context, frame_now, 450);
-                let (evicted_verified_methods, evicted_verified_bytes) =
-                    gc_root.avm2.evict_idle_verified_methods(gc_context, frame_now, 450);
-                if evicted_meshes > 0
-                    || evicted_bitmaps > 0
-                    || evicted_verified_methods > 0
-                {
-                    tracing::info!(
-                        target: "aola_memory",
-                        kind = "gpu_resource_evict",
-                        evicted_meshes,
-                        evicted_bitmaps,
-                        evicted_verified_methods,
-                        evicted_verified_bytes,
-                        "evicted idle Mesh/BitmapCharacter/AVM2 verified resources"
-                    );
+            if DRAW_FRAME {
+                let now = crate::aola_display_cache::current_ms();
+                if this.idle_sweep.prune_due(now) {
+                    gc_root.avm2.prune_dropped_methods();
                 }
+                gc_root.library.sweep_idle_gpu(gc_context, &mut this.idle_sweep, now);
             }
 
             (cache_draws, commands)
@@ -3554,6 +3545,7 @@ impl PlayerBuilder {
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 start_time: Instant::now(),
+                idle_sweep: Default::default(),
                 script_clock: crate::aola_motion_interp::ScriptClock::new(Instant::now()),
                 virtual_time_ms: 0.0,
                 time_offset: 0,

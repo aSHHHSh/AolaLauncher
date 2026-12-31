@@ -12,6 +12,8 @@ mod insight;
 mod insight_panel;
 mod login_bridge;
 mod recording;
+#[cfg(windows)]
+mod run_retention;
 mod perf;
 mod cli;
 mod aola_window;
@@ -270,6 +272,11 @@ fn main() -> Result<(), Error> {
     #[cfg(windows)]
     if let Err(error) = &result {
         eprintln!("{:?}", error)
+    }
+
+    #[cfg(windows)]
+    if result.is_ok() {
+        run_retention::finish();
     }
 
     result

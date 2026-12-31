@@ -37,7 +37,7 @@ pub enum Character<'gc> {
 pub struct BitmapCharacter<'gc> {
     #[collect(require_static)]
     compressed: CompressedBitmap,
-    /// A lazily constructed GPU handle + last-used frame, used when performing fills with this bitmap.
+    /// A lazily constructed GPU handle + last-used time in ms, used when performing fills with this bitmap.
     #[collect(require_static)]
     handle: RefCell<Option<(BitmapHandle, u64)>>,
     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
@@ -70,7 +70,7 @@ impl<'gc> BitmapCharacter<'gc> {
         &self,
         backend: &mut dyn RenderBackend,
     ) -> Result<BitmapHandle, RenderError> {
-        let now = crate::aola_display_cache::current_frame();
+        let now = crate::aola_display_cache::current_ms();
         if let Some((handle, last_used)) = self.handle.borrow_mut().as_mut() {
             *last_used = now;
             return Ok(handle.clone());
@@ -81,12 +81,12 @@ impl<'gc> BitmapCharacter<'gc> {
         Ok(new_handle)
     }
 
-    pub fn evict_if_idle(&self, current_frame: u64, idle_frames: u64) -> bool {
+    pub fn evict_if_idle(&self, now_ms: u64, idle_ms: u64) -> bool {
         let should_evict = self
             .handle
             .borrow()
             .as_ref()
-            .is_some_and(|(_, last_used)| current_frame.saturating_sub(*last_used) >= idle_frames);
+            .is_some_and(|(_, last_used)| now_ms.saturating_sub(*last_used) >= idle_ms);
         if should_evict {
             *self.handle.borrow_mut() = None;
             true

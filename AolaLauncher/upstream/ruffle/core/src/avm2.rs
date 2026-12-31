@@ -198,6 +198,7 @@ pub struct Avm2<'gc> {
     /// Weak registry of bytecode methods that currently hold verified opcodes,
     /// allowing periodic eviction of idle verified method bodies.
     verified_methods: Vec<crate::avm2::method::MethodWeak<'gc>>,
+    prune_cursor: usize,
 
     /// Active Aola Star `SocketServerClient` and `FightData` singletons for
     /// live developer-tool sending and authoritative battle snapshots.
@@ -257,6 +258,7 @@ impl<'gc> Avm2<'gc> {
 
             optimizer_settings: OptimizerSettings::enable_all(),
             verified_methods: Vec::new(),
+            prune_cursor: 0,
             aola_socket_server: None,
             aola_fight_data: None,
             aola_scene_manager: None,
@@ -270,19 +272,35 @@ impl<'gc> Avm2<'gc> {
         self.verified_methods.push(method.downgrade());
     }
 
+    /// Drop dead weak handles in bounded batches without discarding live opcodes.
+    pub(crate) fn prune_dropped_methods(&mut self) {
+        for _ in 0..128 {
+            let Some(method) = self.verified_methods.get(self.prune_cursor) else {
+                self.prune_cursor = 0;
+                break;
+            };
+            if method.is_dropped() {
+                self.verified_methods.swap_remove(self.prune_cursor);
+            } else {
+                self.prune_cursor += 1;
+            }
+        }
+    }
+
     pub fn evict_idle_verified_methods(
         &mut self,
         mc: &Mutation<'gc>,
-        current_frame: u64,
-        idle_frames: u64,
+        now_ms: u64,
+        idle_ms: u64,
     ) -> (usize, usize) {
         let mut evicted_count = 0usize;
         let mut evicted_bytes = 0usize;
+        self.prune_cursor = 0;
         self.verified_methods.retain(|weak| {
             let Some(method) = weak.upgrade(mc) else {
                 return false;
             };
-            let bytes = method.evict_verified_if_idle(mc, current_frame, idle_frames);
+            let bytes = method.evict_verified_if_idle(mc, now_ms, idle_ms);
             if bytes > 0 {
                 evicted_count += 1;
                 evicted_bytes += bytes;

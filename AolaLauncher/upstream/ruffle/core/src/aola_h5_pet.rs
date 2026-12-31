@@ -300,107 +300,116 @@ pub fn static_cache_put(url: &str, bytes: &[u8]) {
     }
 }
 
-// Lightweight per-frame performance counters for `aola_perf` slow-frame breakdown.
-static FRAME_BMD_DECODE_US: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static FRAME_BMD_DECODE_COUNT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-static FRAME_SPINE_RENDER_US: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static FRAME_BMD_DRAW_US: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static FRAME_BMD_DRAW_COUNT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-static FRAME_MC_SKIP_US: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static FRAME_MC_SKIP_COUNT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-static FRAME_AVM2_CALLS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-static FRAME_ENTER_US: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static FRAME_CONSTRUCT_US: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static FRAME_SCRIPTS_US: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static FRAME_INNER_GOTO_US: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static FRAME_INNER_GOTO_COUNT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-static FRAME_ORPHAN_COUNT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+// The VM and its render pass run on the same engine thread. Keep the hot
+// counters local to that thread; the slow-frame logger drains them once.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FrameStats {
+    pub decode_us: u64,
+    pub decodes: u32,
+    pub spine_us: u64,
+    pub draw_us: u64,
+    pub draws: u32,
+    pub skip_us: u64,
+    pub skips: u32,
+    pub calls: u32,
+    pub enter_us: u64,
+    pub construct_us: u64,
+    pub scripts_us: u64,
+    pub goto_us: u64,
+    pub gotos: u32,
+    pub orphans: u32,
+}
+
+thread_local! {
+    static FRAME_STATS: std::cell::Cell<FrameStats> = Default::default();
+}
+
+#[inline]
+fn update_stats(f: impl FnOnce(&mut FrameStats)) {
+    FRAME_STATS.with(|cell| {
+        let mut stats = cell.get();
+        f(&mut stats);
+        cell.set(stats);
+    });
+}
+
+pub(crate) fn take_frame_stats() -> FrameStats {
+    FRAME_STATS.with(std::cell::Cell::take)
+}
 
 #[inline]
 pub fn record_frame_phases(enter_us: u64, construct_us: u64, scripts_us: u64, orphans: usize) {
-    FRAME_ENTER_US.store(enter_us, std::sync::atomic::Ordering::Relaxed);
-    FRAME_CONSTRUCT_US.store(construct_us, std::sync::atomic::Ordering::Relaxed);
-    FRAME_SCRIPTS_US.store(scripts_us, std::sync::atomic::Ordering::Relaxed);
-    FRAME_ORPHAN_COUNT.store(orphans.min(u32::MAX as usize) as u32, std::sync::atomic::Ordering::Relaxed);
+    update_stats(|s| {
+        s.enter_us = enter_us;
+        s.construct_us = construct_us;
+        s.scripts_us = scripts_us;
+        s.orphans = orphans.min(u32::MAX as usize) as u32;
+    });
 }
 
 #[inline]
 pub fn record_inner_goto_us(us: u64) {
-    FRAME_INNER_GOTO_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-    FRAME_INNER_GOTO_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[inline]
-pub fn take_frame_phase_breakdown() -> (u64, u64, u64, u64, u32, u32) {
-    let e = FRAME_ENTER_US.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let c = FRAME_CONSTRUCT_US.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let s = FRAME_SCRIPTS_US.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let g = FRAME_INNER_GOTO_US.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let gc = FRAME_INNER_GOTO_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let o = FRAME_ORPHAN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-    (e, c, s, g, gc, o)
+    update_stats(|s| {
+        s.goto_us += us;
+        s.gotos = s.gotos.saturating_add(1);
+    });
 }
 
 #[inline]
 pub fn record_bmd_decode_us(us: u64) {
-    FRAME_BMD_DECODE_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-    FRAME_BMD_DECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    update_stats(|s| {
+        s.decode_us += us;
+        s.decodes = s.decodes.saturating_add(1);
+    });
 }
 
 #[inline]
 pub fn record_bmd_draw_us(us: u64) {
-    FRAME_BMD_DRAW_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-    FRAME_BMD_DRAW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    update_stats(|s| {
+        s.draw_us += us;
+        s.draws = s.draws.saturating_add(1);
+    });
 }
 
 #[inline]
 pub fn record_mc_skip_us(us: u64, skipped: bool) {
-    FRAME_MC_SKIP_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-    if skipped {
-        FRAME_MC_SKIP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    update_stats(|s| {
+        s.skip_us += us;
+        s.skips = s.skips.saturating_add(u32::from(skipped));
+    });
 }
 
 #[inline]
 pub fn record_avm2_call() {
-    FRAME_AVM2_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    update_stats(|s| s.calls = s.calls.saturating_add(1));
 }
 
 #[inline]
 pub fn record_spine_render_us(us: u64) {
-    FRAME_SPINE_RENDER_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    update_stats(|s| s.spine_us += us);
 }
 
-#[inline]
-pub fn take_frame_perf_counters() -> (u64, u32, u64) {
-    let bmd_us = FRAME_BMD_DECODE_US.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let bmd_cnt = FRAME_BMD_DECODE_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let spine_us = FRAME_SPINE_RENDER_US.swap(0, std::sync::atomic::Ordering::Relaxed);
-    (bmd_us, bmd_cnt, spine_us)
-}
+#[cfg(test)]
+mod frame_stats_tests {
+    use super::*;
 
-#[inline]
-pub fn take_frame_avm2_breakdown() -> (u64, u32, u64, u32, u32) {
-    let draw_us = FRAME_BMD_DRAW_US.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let draw_cnt = FRAME_BMD_DRAW_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let mc_us = FRAME_MC_SKIP_US.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let mc_cnt = FRAME_MC_SKIP_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let calls = FRAME_AVM2_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
-    (draw_us, draw_cnt, mc_us, mc_cnt, calls)
+    #[test]
+    fn stats_are_thread_local_and_drained_once() {
+        take_frame_stats();
+        record_avm2_call();
+        record_mc_skip_us(2, false);
+        record_mc_skip_us(5, true);
+        record_bmd_draw_us(3);
+        std::thread::spawn(|| {
+            assert_eq!(take_frame_stats().calls, 0);
+            record_avm2_call();
+            record_avm2_call();
+            assert_eq!(take_frame_stats().calls, 2);
+        }).join().unwrap();
+        let stats = take_frame_stats();
+        assert_eq!((stats.calls, stats.skip_us, stats.skips, stats.draw_us), (1, 7, 1, 3));
+        assert_eq!(take_frame_stats().calls, 0);
+    }
 }
 
 /// Extracts the numeric pet ID from a plain warehouse/pokedex `peticon` SWF URL, e.g.:

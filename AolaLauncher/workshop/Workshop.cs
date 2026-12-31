@@ -40,7 +40,8 @@ sealed class Workshop : Form {
             core.NewWindowRequested+=(s,e)=>{e.Handled=true;};
             core.AddWebResourceRequestedFilter("https://workshop.invalid/*",CoreWebView2WebResourceContext.All);
             core.WebResourceRequested+=(s,e)=>{
-                if(e.Request.Uri=="https://workshop.invalid/ort.wasm.min.js")e.Response=env.CreateWebResourceResponse(Resource("ort.wasm.min.js"),200,"OK","Content-Type: application/javascript\r\nCache-Control: no-store");
+                if(e.Request.Uri=="https://workshop.invalid/demo.zip")e.Response=env.CreateWebResourceResponse(Resource("demo.zip"),200,"OK","Content-Type: application/zip\r\nCache-Control: no-store");
+                else if(e.Request.Uri=="https://workshop.invalid/ort.wasm.min.js")e.Response=env.CreateWebResourceResponse(Resource("ort.wasm.min.js"),200,"OK","Content-Type: application/javascript\r\nCache-Control: no-store");
                 else if(e.Request.Uri=="https://workshop.invalid/ort-wasm-simd.wasm")e.Response=env.CreateWebResourceResponse(Resource("ort-wasm-simd.wasm"),200,"OK","Content-Type: application/wasm\r\nCache-Control: no-store");
                 else if(e.Request.Uri=="https://workshop.invalid/u2netp.onnx")e.Response=env.CreateWebResourceResponse(Resource("u2netp.onnx"),200,"OK","Content-Type: application/octet-stream\r\nCache-Control: no-store");
                 else if(e.Request.Uri=="https://workshop.invalid/ort-license.txt")e.Response=env.CreateWebResourceResponse(Resource("ort-license.txt"),200,"OK","Content-Type: text/plain\r\nCache-Control: no-store");

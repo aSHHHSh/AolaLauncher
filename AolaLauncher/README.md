@@ -8,19 +8,25 @@
 |---|---|
 | `src/` | 启动器主程序（Rust），产物为 `xingqi-launcher.exe` |
 | `login/` | 登录窗（C# + WebView2），产物为 `aola-login.exe` |
-| `desktop/` | 构建时由 `desktop/install.ps1` 集成进 Ruffle 的补丁与模块 |
-| `upstream/ruffle/` | 自维护的 Ruffle fork，基线版本见 `ruffle-revision.txt` |
+| `desktop/` | 源码检查脚本和内存观测工具 |
+| `upstream/ruffle/` | 已整合的播放器源码，构建和维护都使用此目录 |
 | `assets/` | 图标资源 |
 
 ## 构建（Windows）
 
-需要 Rust 工具链、.NET Framework（`csc`），以及 `rc.exe` 或 `windres.exe`。
+在 `AolaLauncher` 目录使用 PowerShell 7。需要 Rust、C/C++ 构建工具、Java 17 或更高版本、.NET Framework（`csc`），以及 `rc.exe` 或 `windres.exe`。
 
 ```powershell
 .\build.ps1 -Profile release
 ```
 
-构建产物输出到 `dist-release\`。
+构建产物输出到 `dist-release\`。构建前会调用 `desktop/install.ps1` 只读检查关键文件。缺失时，请从本仓库同一版本补齐提示列出的文件，保留其他本地改动。
+
+## 维护源码
+
+- 播放器功能直接改在 `upstream/ruffle/`。命令行和桌面面板共用 `desktop/src/insight.rs` 和 `desktop/src/recording.rs`，这两个路径均相对于该播放器目录。运行 `cargo test --locked` 可检查快照解析、旧回放兼容性和 JSONL 字段限制。
+- `desktop/watch-memory-probe.ps1` 保留为独立的内存观测工具。
+- 如需对比官方 Ruffle 基线，可单独运行 `./restore-ruffle.ps1`。它按 `ruffle-revision.txt` 联网下载到新的 `target/ruffle-reference-<提交哈希>/` 目录。目录已存在时脚本会退出。正常构建无需此步骤。
 
 ## 运行
 

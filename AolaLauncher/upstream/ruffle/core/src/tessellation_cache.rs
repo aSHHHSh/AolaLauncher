@@ -14,7 +14,7 @@ const RETESSELLATION_CACHE_SIZE: usize = 4;
 pub(crate) struct TessellationCache {
     entries: [Option<(f32, ShapeHandle)>; RETESSELLATION_CACHE_SIZE],
     len: usize,
-    last_used_frame: u64,
+    last_used_ms: u64,
 }
 
 /// A cache for tessellated shapes at different scales, using a simple LRU eviction policy.
@@ -30,7 +30,7 @@ impl TessellationCache {
         Self {
             entries: std::array::from_fn(|_| None),
             len: 0,
-            last_used_frame: 0,
+            last_used_ms: 0,
         }
     }
 
@@ -63,7 +63,7 @@ impl TessellationCache {
 
         // If we found a suitable cached entry, move it to the most recently used position.
         best_index.map(|index| {
-            self.last_used_frame = crate::aola_display_cache::current_frame();
+            self.last_used_ms = crate::aola_display_cache::current_ms();
             self.touch_entry(index)
         })
     }
@@ -73,7 +73,7 @@ impl TessellationCache {
     /// If the cache is full, the least recently used entry will be evicted to make room for the new entry.
     /// We assume that the caller has already checked that the new entry is not too similar to existing entries.
     pub(crate) fn insert(&mut self, scale: f32, handle: ShapeHandle) {
-        self.last_used_frame = crate::aola_display_cache::current_frame();
+        self.last_used_ms = crate::aola_display_cache::current_ms();
         if self.len < RETESSELLATION_CACHE_SIZE {
             // If the cache is not full, simply add the new entry at the end.
             self.entries[self.len] = Some((scale, handle));
@@ -94,9 +94,9 @@ impl TessellationCache {
         self.len
     }
 
-    /// Evicts cached GPU shape handles if this graphic has not been rendered for `idle_frames`.
-    pub(crate) fn evict_if_idle(&mut self, current_frame: u64, idle_frames: u64) -> usize {
-        if self.len == 0 || current_frame.saturating_sub(self.last_used_frame) < idle_frames {
+    /// Evicts cached GPU shape handles if this graphic has not been rendered for `idle_ms`.
+    pub(crate) fn evict_if_idle(&mut self, now_ms: u64, idle_ms: u64) -> usize {
+        if self.len == 0 || now_ms.saturating_sub(self.last_used_ms) < idle_ms {
             return 0;
         }
         let evicted = self.len;

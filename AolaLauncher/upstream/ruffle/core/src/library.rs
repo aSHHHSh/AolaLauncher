@@ -138,6 +138,8 @@ impl<'gc> std::ops::Deref for MovieLibraryMut<'_, 'gc> {
 struct MovieLibraryData<'gc> {
     swf: SwfMovie<'gc>,
     characters: HashMap<CharacterId, Character<'gc>>,
+    // Stable insertion order allows resuming a sweep without skipping through a HashMap.
+    gpu_ids: Vec<CharacterId>,
     export_characters: Avm1PropertyMap<'gc, CharacterId>,
     imported_assets: HashMap<AvmString<'gc>, CharacterId>,
     jpeg_tables: Option<SwfSlice>,
@@ -150,6 +152,7 @@ impl<'gc> MovieLibraryData<'gc> {
         Self {
             swf,
             characters: HashMap::new(),
+            gpu_ids: Vec::new(),
             imported_assets: HashMap::new(),
             export_characters: Avm1PropertyMap::new(),
             jpeg_tables: None,
@@ -170,6 +173,9 @@ impl<'a, 'gc> MovieLibraryMut<'a, 'gc> {
         }
         if let Character::Font(font) = character {
             inner.fonts.register(font);
+        }
+        if matches!(character, Character::Graphic(_) | Character::MorphShape(_) | Character::Bitmap(_)) {
+            inner.gpu_ids.push(id);
         }
         inner.characters.insert(id, character);
         true
@@ -253,27 +259,36 @@ impl<'gc> MovieLibrary<'gc> {
         (mcs, graphics, bitmaps, fonts, glyphs, texts, sounds)
     }
 
-    pub fn evict_idle_gpu_resources(&self, current_frame: u64, idle_frames: u64) -> (usize, usize) {
+    fn evict_gpu_batch(
+        &self,
+        now_ms: u64,
+        idle_ms: u64,
+        offset: usize,
+        budget: usize,
+    ) -> (usize, usize, usize, bool) {
         let inner = self.0.borrow();
         let mut evicted_meshes = 0usize;
         let mut evicted_bitmaps = 0usize;
-        for ch in inner.characters.values() {
+        let ids = inner.gpu_ids.get(offset..).unwrap_or_default();
+        let visited = budget.min(ids.len());
+        for id in &ids[..visited] {
+            let Some(ch) = inner.characters.get(id) else { continue };
             match ch {
                 Character::Graphic(graphic) => {
-                    evicted_meshes += graphic.evict_idle_gpu_resources(current_frame, idle_frames);
+                    evicted_meshes += graphic.evict_idle_gpu_resources(now_ms, idle_ms);
                 }
                 Character::MorphShape(morph) => {
-                    evicted_meshes += morph.evict_idle_gpu_resources(current_frame, idle_frames);
+                    evicted_meshes += morph.evict_idle_gpu_resources(now_ms, idle_ms);
                 }
                 Character::Bitmap(bitmap) => {
-                    if bitmap.evict_if_idle(current_frame, idle_frames) {
+                    if bitmap.evict_if_idle(now_ms, idle_ms) {
                         evicted_bitmaps += 1;
                     }
                 }
                 _ => {}
             }
         }
-        (evicted_meshes, evicted_bitmaps)
+        (evicted_meshes, evicted_bitmaps, visited, visited == ids.len())
     }
 
     pub fn characters_cloned(&self) -> HashMap<CharacterId, Character<'gc>> {
@@ -633,17 +648,40 @@ impl<'gc> Library<'gc> {
         self.movie_libraries.known_movies(mc)
     }
 
+    pub(crate) fn sweep_idle_gpu(
+        &self,
+        mc: &Mutation<'gc>,
+        sweep: &mut crate::aola_display_cache::IdleSweep,
+        now_ms: u64,
+    ) {
+        let libraries = &self.movie_libraries.0;
+        sweep.visit(
+            now_ms,
+            crate::aola_telemetry::is_in_battle(),
+            crate::aola_telemetry::last_scene_switch_ms(),
+            libraries.keys().copied(),
+            |key, offset, budget| {
+                // Re-resolve each slice. GC may have unloaded this movie since the last frame.
+                let Some(entry) = libraries.get(&key) else { return (0, true) };
+                let Some(lib) = entry.library.upgrade(mc) else { return (0, true) };
+                let (_, _, visited, done) =
+                    MovieLibrary(lib).evict_gpu_batch(now_ms, 7_500, offset, budget);
+                (visited, done)
+            },
+        );
+    }
+
     pub fn evict_idle_gpu_resources(
         &self,
         mc: &Mutation<'gc>,
-        current_frame: u64,
-        idle_frames: u64,
+        now_ms: u64,
+        idle_ms: u64,
     ) -> (usize, usize) {
         let mut meshes = 0usize;
         let mut bitmaps = 0usize;
         for movie in self.known_movies(mc) {
             if let Some(lib) = self.library_for_movie(movie, mc) {
-                let (m, b) = lib.evict_idle_gpu_resources(current_frame, idle_frames);
+                let (m, b, _, _) = lib.evict_gpu_batch(now_ms, idle_ms, 0, usize::MAX);
                 meshes += m;
                 bitmaps += b;
             }
