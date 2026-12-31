@@ -4,10 +4,7 @@ use crate::utils::{BufferDimensions, remove_srgb};
 use ruffle_render::bitmap::PixelRegion;
 use std::fmt::Debug;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::instrument;
-
-static NEXT_TEXTURE_TARGET_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub trait RenderTargetFrame: Debug {
     fn into_view(self) -> wgpu::TextureView;
@@ -197,7 +194,6 @@ pub struct TextureTarget {
     pub texture: wgpu::Texture,
     pub format: wgpu::TextureFormat,
     pub buffer: Option<TextureBufferInfo>,
-    pub generation: u64,
 }
 
 #[derive(Debug)]
@@ -284,7 +280,6 @@ impl TextureTarget {
             texture,
             format,
             buffer,
-            generation: NEXT_TEXTURE_TARGET_GEN.fetch_add(1, Ordering::Relaxed),
         })
     }
 

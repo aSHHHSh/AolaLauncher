@@ -161,7 +161,8 @@ impl ViewTransform {
         let [left, top, draw_w, draw_h] = movie_rect_px;
         let rx = sx as f32 - left;
         let ry = sy as f32 - top;
-        if rx < 0.0 || ry < 0.0 || rx > draw_w || ry > draw_h {
+        // The right/bottom boundary is the first pixel of the letterbox.
+        if !(0.0..draw_w).contains(&rx) || !(0.0..draw_h).contains(&ry) {
             return None;
         }
         let [u0, v0, u1, v1] = self.uv_rect();
@@ -1179,6 +1180,19 @@ mod tests {
         let _ = gm.on_touch(1, GesturePhase::Ended, (400.0, 400.0), t0 + Duration::from_millis(40), &cfg, SF, RECT, TARGET);
         let _ = gm.on_touch(3, GesturePhase::Ended, (800.0, 400.0), t0 + Duration::from_millis(50), &cfg, SF, RECT, TARGET);
         assert_eq!(gm.state, GestureState::Idle);
+    }
+
+    #[test]
+    fn letterbox_edges_do_not_map_to_off_stage_coordinates() {
+        let view = ViewTransform::default();
+        let rect = [80.0, 0.0, 1440.0, 840.0];
+        let target = (1440, 840);
+        assert_eq!(view.screen_to_movie_px(80.0, 0.0, rect, target), Some((0.0, 0.0)));
+        assert_eq!(view.screen_to_movie_px(800.0, 420.0, rect, target), Some((720.0, 420.0)));
+        assert!(view.screen_to_movie_uv(1519.5, 839.5, rect).is_some());
+        for (x, y) in [(79.5, 420.0), (1520.0, 420.0), (800.0, 840.0)] {
+            assert!(view.screen_to_movie_uv(x, y, rect).is_none());
+        }
     }
 
     #[test]

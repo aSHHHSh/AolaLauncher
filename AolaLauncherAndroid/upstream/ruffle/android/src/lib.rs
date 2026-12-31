@@ -5,8 +5,10 @@ mod battle_data_ui;
 mod blit;
 mod catalog;
 mod crash_guard;
+mod display;
 mod engine_thread;
 mod entry;
+mod frame_window;
 mod gesture;
 mod login_bridge;
 mod map_activity_ui;
@@ -56,8 +58,6 @@ fn reset_engine_trace(header: &str) {
 
 #[cfg(target_os = "android")]
 use android_activity::AndroidApp;
-
-const AOLA_ASPECT: f32 = 960.0 / 560.0;
 
 #[derive(Clone)]
 struct PendingSession {
@@ -434,7 +434,6 @@ struct SurfaceState {
     egui_renderer: egui_wgpu::Renderer,
     blit: blit::DirectBlitPipeline,
     movie_tex_id: Option<egui::TextureId>,
-    movie_tex_gen: u64,
 }
 
 fn sync_movie_texture_snapshot(
@@ -442,14 +441,14 @@ fn sync_movie_texture_snapshot(
     surf: &mut SurfaceState,
     snap: &TextureSnapshot,
 ) {
-    if surf.movie_tex_id.is_some() && surf.movie_tex_gen == snap.generation {
+    if surf.movie_tex_id.is_some() && surf.blit.has_source(&snap.texture) {
         return;
     }
     let view = snap
         .texture
         .create_view(&wgpu::TextureViewDescriptor::default());
     surf.blit
-        .sync_source_texture(&descriptors.device, snap.generation, &view);
+        .sync_source_texture(&descriptors.device, &snap.texture, &view);
     if let Some(old_id) = surf.movie_tex_id {
         surf.egui_renderer.update_egui_texture_from_wgpu_texture(
             &descriptors.device,
@@ -464,7 +463,6 @@ fn sync_movie_texture_snapshot(
             wgpu::FilterMode::Linear,
         ));
     }
-    surf.movie_tex_gen = snap.generation;
 }
 
 #[derive(Clone)]
@@ -527,8 +525,7 @@ struct AndroidRuffleApp {
     last_memory_pressure: i32,
     present_samples: VecDeque<Instant>,
     game_render_samples: VecDeque<Instant>,
-    frame_intervals_ms: VecDeque<f64>,
-    last_present_instant: Option<Instant>,
+    frame_window: frame_window::FrameWindow,
     perf: PerfMetrics,
 }
 
@@ -611,8 +608,7 @@ impl AndroidRuffleApp {
             last_memory_pressure: 0,
             present_samples: VecDeque::with_capacity(256),
             game_render_samples: VecDeque::with_capacity(256),
-            frame_intervals_ms: VecDeque::with_capacity(180),
-            last_present_instant: None,
+            frame_window: frame_window::FrameWindow::default(),
             perf: PerfMetrics::default(),
         }
     }
@@ -831,23 +827,9 @@ impl AndroidRuffleApp {
     }
 
     fn compute_movie_layout(&mut self, surf_w: u32, surf_h: u32) -> (u32, u32) {
-        let sw = surf_w.max(1) as f32;
-        let sh = surf_h.max(1) as f32;
-        let (left, top, draw_w, draw_h) = if prefs::aspect_mode() == prefs::ASPECT_FILL {
-            (0.0, 0.0, sw, sh)
-        } else {
-            let screen_aspect = sw / sh;
-            if screen_aspect > AOLA_ASPECT {
-                let h = sh;
-                let w = h * AOLA_ASPECT;
-                ((sw - w) * 0.5, 0.0, w, h)
-            } else {
-                let w = sw;
-                let h = w / AOLA_ASPECT;
-                (0.0, (sh - h) * 0.5, w, h)
-            }
-        };
-        self.movie_rect_px = [left, top, draw_w.max(1.0), draw_h.max(1.0)];
+        let fill = prefs::aspect_mode() == prefs::ASPECT_FILL;
+        self.movie_rect_px = display::movie_rect_px(surf_w, surf_h, fill);
+        let [_, _, draw_w, draw_h] = self.movie_rect_px;
 
         let scale_pct = if prefs::dyn_res_enabled() {
             self.effective_scale_pct
@@ -1037,18 +1019,16 @@ impl AndroidRuffleApp {
 
         let mut blit = blit::DirectBlitPipeline::new(&descriptors.device, format);
         let mut movie_tex_id = None;
-        let mut movie_tex_gen = 0u64;
         if self.engine.has_player()
             && let Some(snap) = self.engine.resize(tw, th).or_else(|| self.engine.cached_texture())
         {
             let view = snap.texture.create_view(&wgpu::TextureViewDescriptor::default());
-            blit.sync_source_texture(&descriptors.device, snap.generation, &view);
+            blit.sync_source_texture(&descriptors.device, &snap.texture, &view);
             movie_tex_id = Some(egui_renderer.register_native_texture(
                 &descriptors.device,
                 &view,
                 wgpu::FilterMode::Linear,
             ));
-            movie_tex_gen = snap.generation;
         }
 
         self.surface = Some(SurfaceState {
@@ -1060,7 +1040,6 @@ impl AndroidRuffleApp {
             egui_renderer,
             blit,
             movie_tex_id,
-            movie_tex_gen,
         });
         self.force_blit = true;
         self.sync_live_status();
@@ -1331,34 +1310,36 @@ impl AndroidRuffleApp {
         self.apply_render_target_resize();
     }
 
+    fn reset_presentation(&mut self) {
+        self.pacer.reset();
+        self.frame_window = frame_window::FrameWindow::default();
+        self.present_samples.clear();
+        self.game_render_samples.clear();
+        self.dyn_res.reset(self.effective_scale_pct);
+        self.perf.frame_avg_ms = 0.0;
+        self.perf.frame_p95_ms = 0.0;
+        self.perf.frame_p99_ms = 0.0;
+        self.perf.one_pct_low_fps = 0.0;
+        self.perf.actual_present_fps = 0.0;
+        self.perf.game_render_fps = 0.0;
+    }
+
     fn record_present(&mut self, now: Instant, movie_rendered: bool) {
         let mut last_ms = 0.0;
-        if let Some(prev) = self.last_present_instant {
-            let dt_us = now.saturating_duration_since(prev).as_micros() as u64;
+        if let Some((dt_us, stats)) = self.frame_window.observe(now) {
             ruffle_core::aola_telemetry::record_frame_interval_us(dt_us);
-            let ms = dt_us as f64 / 1000.0;
-            last_ms = ms;
-            if self.frame_intervals_ms.len() >= 180 {
-                self.frame_intervals_ms.pop_front();
-            }
-            self.frame_intervals_ms.push_back(ms);
-            let mut sorted: Vec<f64> = self.frame_intervals_ms.iter().copied().collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            if !sorted.is_empty() {
-                let sum: f64 = sorted.iter().sum();
-                self.perf.frame_avg_ms = sum / sorted.len() as f64;
-                let idx95 = ((sorted.len() as f64) * 0.95).floor() as usize;
-                let idx99 = ((sorted.len() as f64) * 0.99).floor() as usize;
-                self.perf.frame_p95_ms = sorted[idx95.min(sorted.len() - 1)];
-                self.perf.frame_p99_ms = sorted[idx99.min(sorted.len() - 1)];
-                self.perf.one_pct_low_fps = if self.perf.frame_p99_ms > 0.1 {
-                    1000.0 / self.perf.frame_p99_ms
+            last_ms = dt_us as f64 / 1000.0;
+            if let Some(stats) = stats {
+                self.perf.frame_avg_ms = stats.mean_ms;
+                self.perf.frame_p95_ms = stats.p95_ms;
+                self.perf.frame_p99_ms = stats.p99_ms;
+                self.perf.one_pct_low_fps = if stats.p99_ms > 0.1 {
+                    1000.0 / stats.p99_ms
                 } else {
                     0.0
                 };
             }
         }
-        self.last_present_instant = Some(now);
         self.present_samples.push_back(now);
         while let Some(&front) = self.present_samples.front() {
             if now.saturating_duration_since(front) > Duration::from_secs(1) {
@@ -2124,7 +2105,7 @@ impl ApplicationHandler<AndroidUserEvent> for AndroidRuffleApp {
         let now = Instant::now();
         self.next_render_time = now;
         self.last_logic_tick_req = now;
-        self.pacer.reset();
+        self.reset_presentation();
         self.redraw_pending = false;
         self.engine.reset_clock();
         ruffle_core::aola_motion_interp::mark_scene_cut();
@@ -2367,7 +2348,7 @@ impl ApplicationHandler<AndroidUserEvent> for AndroidRuffleApp {
                 if paused {
                     self.reset_gesture_safely();
                 } else {
-                    self.pacer.reset();
+                    self.reset_presentation();
                     self.engine.reset_clock();
                 }
             }
@@ -2380,7 +2361,7 @@ impl ApplicationHandler<AndroidUserEvent> for AndroidRuffleApp {
                 } else {
                     let now = Instant::now();
                     self.next_render_time = now;
-                    self.pacer.reset();
+                    self.reset_presentation();
                     self.engine.reset_clock();
                     self.engine.set_volume(prefs::effective_volume());
                     #[cfg(target_os = "android")]
@@ -2388,6 +2369,11 @@ impl ApplicationHandler<AndroidUserEvent> for AndroidRuffleApp {
                 }
             }
             AndroidUserEvent::SetOverlayOccluded(occluded) => {
+                if self.overlay_occluded && !occluded {
+                    self.reset_presentation();
+                    self.redraw_pending = false;
+                    self.next_render_time = Instant::now();
+                }
                 self.overlay_occluded = occluded;
                 if occluded {
                     self.reset_gesture_safely();
@@ -2590,7 +2576,10 @@ impl ApplicationHandler<AndroidUserEvent> for AndroidRuffleApp {
         let needs_logic_render = self.engine.needs_render()
             || self.entry_error.is_some()
             || !self.first_frame_seen;
-        if needs_logic_render && !self.redraw_pending && now >= self.next_render_time {
+        if needs_logic_render && !self.redraw_pending && !self.overlay_occluded
+            && now >= self.next_render_time
+            && self.pacer.needs_timer(now, self.display_info.current_hz)
+        {
             self.movie_render_due = true;
             self.redraw_pending = true;
             if let Some(s) = &self.surface { s.window.request_redraw(); }

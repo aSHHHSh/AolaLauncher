@@ -213,7 +213,7 @@ pub struct DirectBlitPipeline {
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
     last_uniforms: Option<BlitUniforms>,
-    cached_bind_group: Option<(u64, wgpu::BindGroup)>,
+    cached_bind_group: Option<(wgpu::Texture, wgpu::BindGroup)>,
     is_srgb_target: bool,
 }
 
@@ -316,19 +316,17 @@ impl DirectBlitPipeline {
         }
     }
 
+    // Texture equality compares wgpu handles, including replacements at the same size.
+    pub fn has_source(&self, texture: &wgpu::Texture) -> bool {
+        self.cached_bind_group.as_ref().is_some_and(|(bound, _)| bound == texture)
+    }
+
     pub fn sync_source_texture(
         &mut self,
         device: &wgpu::Device,
-        generation: u64,
+        texture: &wgpu::Texture,
         view: &wgpu::TextureView,
     ) {
-        if self
-            .cached_bind_group
-            .as_ref()
-            .is_some_and(|(cached_gen, _)| *cached_gen == generation)
-        {
-            return;
-        }
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("xingqi-android-blit-bg"),
             layout: &self.bind_group_layout,
@@ -347,7 +345,7 @@ impl DirectBlitPipeline {
                 },
             ],
         });
-        self.cached_bind_group = Some((generation, bg));
+        self.cached_bind_group = Some((texture.clone(), bg));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -388,21 +386,21 @@ impl DirectBlitPipeline {
         // Auto-place GPU magnifier above finger (or shifted aside if near top edge) and clamp inside screen.
         let (loupe_geom, loupe_sample) = match loupe {
             Some(l) => {
-                let r_px = (l.size_px * 0.5).clamp(40.0, sh * 0.34);
-                let margin = r_px + 14.0;
+                let (r_px, margin_x, margin_y) =
+                    crate::display::loupe_bounds(sw, sh, l.size_px, l.circle);
                 let mut cx = l.finger_px[0];
                 let mut cy = l.finger_px[1] - r_px * 1.48;
-                if cy < margin {
+                if cy < margin_y {
                     // Near top edge: shift beside finger (away from screen edge) so finger never blocks it.
-                    cy = (l.finger_px[1] + r_px * 0.35).clamp(margin, (sh - margin).max(margin));
+                    cy = l.finger_px[1] + r_px * 0.35;
                     cx = if l.finger_px[0] > sw * 0.5 {
                         l.finger_px[0] - r_px * 1.65
                     } else {
                         l.finger_px[0] + r_px * 1.65
                     };
                 }
-                cx = cx.clamp(margin, (sw - margin).max(margin));
-                cy = cy.clamp(margin, (sh - margin).max(margin));
+                cx = cx.clamp(margin_x, sw - margin_x);
+                cy = cy.clamp(margin_y, sh - margin_y);
                 let shape_code = match (l.circle, l.observe_only) {
                     (true, false) => 1.0,
                     (true, true) => 2.0,

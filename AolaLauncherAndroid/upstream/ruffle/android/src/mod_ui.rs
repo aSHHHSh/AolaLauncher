@@ -11,9 +11,164 @@
 
 use crate::catalog;
 use ruffle_core::aola_h5_pet::{self, PosterMod};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 const MAX_MOD_THUMB_CACHE: usize = 64;
+const MAX_THUMB_JOBS: usize = 2;
+const THUMB_RETRY: Duration = Duration::from_secs(30);
+
+// The UI renders posters at 56x32 points and icons at 32x32. Keep 3x detail
+// without ever uploading a full poster to the preview cache.
+fn decode_thumb(bytes: &[u8], poster: bool) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(48 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let width = if poster { 168 } else { 96 };
+    if img.width() > width || img.height() > 96 {
+        Some(img.thumbnail(width, 96).into_rgba8())
+    } else {
+        Some(img.into_rgba8())
+    }
+}
+
+struct ThumbJob {
+    key: String,
+    generation: Weak<()>,
+    rx: mpsc::Receiver<Option<image::RgbaImage>>,
+}
+
+#[derive(Default)]
+struct ThumbQueue {
+    generation: Arc<()>,
+    jobs: Vec<ThumbJob>,
+    failures: VecDeque<(String, Instant)>,
+}
+
+impl ThumbQueue {
+    fn clear(&mut self) {
+        self.generation = Arc::new(());
+        self.failures.clear();
+        // Discard queued pixels immediately. An unfinished download still
+        // occupies its slot until it exits, even across repeated trims.
+        self.jobs.retain(|job| matches!(job.rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    fn can_request(&self, key: &str) -> bool {
+        self.jobs.len() < MAX_THUMB_JOBS
+            && !self.jobs.iter().any(|job| job.key == key)
+            && !self.failures.iter().any(|(failed, _)| failed == key)
+    }
+
+    fn reserve(&mut self, key: String) -> Option<(mpsc::SyncSender<Option<image::RgbaImage>>, Weak<()>)> {
+        if !self.can_request(&key) {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let generation = Arc::downgrade(&self.generation);
+        self.jobs.push(ThumbJob { key, generation: generation.clone(), rx });
+        Some((tx, generation))
+    }
+
+    fn poll(&mut self, now: Instant, mut ready: impl FnMut(String, image::RgbaImage)) {
+        while self.failures.front().is_some_and(|(_, until)| now >= *until) {
+            self.failures.pop_front();
+        }
+        for index in (0..self.jobs.len()).rev() {
+            let image = match self.jobs[index].rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            let job = self.jobs.swap_remove(index);
+            if job.generation.upgrade().is_none() {
+                continue;
+            }
+            if let Some(rgba) = image {
+                ready(job.key, rgba);
+            } else {
+                if self.failures.len() >= MAX_MOD_THUMB_CACHE {
+                    self.failures.pop_front();
+                }
+                self.failures.push_back((job.key, now + THUMB_RETRY));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba([11, 22, 33, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn previews_have_a_pixel_budget_and_small_icons_are_not_upscaled() {
+        let bytes = png(1792, 1024);
+        let poster = decode_thumb(&bytes, true).unwrap();
+        assert_eq!(poster.dimensions(), (168, 96));
+        assert_eq!(poster.as_raw().len() * MAX_MOD_THUMB_CACHE, 4_128_768);
+        assert_eq!(decode_thumb(&png(512, 512), false).unwrap().dimensions(), (96, 96));
+        let small = decode_thumb(&png(21, 27), false).unwrap();
+        assert_eq!(small.dimensions(), (21, 27));
+        assert_eq!(small.get_pixel(0, 0).0, [11, 22, 33, 255]);
+        assert!(decode_thumb(&png(4097, 1), true).is_none());
+        assert!(decode_thumb(b"invalid", true).is_none());
+    }
+
+    #[test]
+    fn a_trim_drops_queued_and_late_results_without_oversubscribing_workers() {
+        let mut queue = ThumbQueue::default();
+        let (a, _) = queue.reserve("a".into()).unwrap();
+        let (b, token) = queue.reserve("b".into()).unwrap();
+        assert!(queue.reserve("c".into()).is_none());
+        a.send(Some(image::RgbaImage::new(1, 1))).unwrap();
+        queue.clear();
+        assert!(token.upgrade().is_none());
+        assert_eq!(queue.jobs.len(), 1);
+        let (c, _) = queue.reserve("c".into()).unwrap();
+        assert!(queue.reserve("d".into()).is_none());
+        b.send(Some(image::RgbaImage::new(1, 1))).unwrap();
+        c.send(Some(image::RgbaImage::new(2, 2))).unwrap();
+        let mut results = Vec::new();
+        queue.poll(Instant::now(), |key, img| results.push((key, img.dimensions())));
+        assert_eq!(results, vec![("c".to_string(), (2, 2))]);
+        assert!(queue.jobs.is_empty());
+        assert!(queue.failures.is_empty());
+    }
+
+    #[test]
+    fn failed_or_disconnected_jobs_can_retry_without_a_growing_key_set() {
+        let mut queue = ThumbQueue::default();
+        let now = Instant::now();
+        for id in 0..200 {
+            let key = id.to_string();
+            let (tx, _) = queue.reserve(key.clone()).unwrap();
+            assert!(queue.reserve(key.clone()).is_none());
+            if id % 2 == 0 {
+                tx.send(None).unwrap();
+            }
+            drop(tx);
+            queue.poll(now, |_, _| panic!("unexpected thumbnail"));
+            assert!(!queue.can_request(&key));
+        }
+        assert_eq!(queue.failures.len(), MAX_MOD_THUMB_CACHE);
+        queue.poll(now + THUMB_RETRY, |_, _| panic!("unexpected thumbnail"));
+        assert!(queue.can_request("199"));
+        assert!(queue.failures.is_empty());
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModTab {
@@ -40,14 +195,11 @@ pub struct OfficialModUi {
     poster_versions: BTreeMap<String, String>,
     thumbs: HashMap<String, egui::TextureHandle>,
     thumb_order: VecDeque<String>,
-    thumb_pending: HashSet<String>,
-    thumb_rx: std::sync::mpsc::Receiver<(String, Vec<u8>)>,
-    thumb_tx: std::sync::mpsc::Sender<(String, Vec<u8>)>,
+    requests: ThumbQueue,
 }
 
 impl Default for OfficialModUi {
     fn default() -> Self {
-        let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         Self {
             open: false,
             tab: ModTab::Form,
@@ -65,9 +217,7 @@ impl Default for OfficialModUi {
             poster_versions: BTreeMap::new(),
             thumbs: HashMap::new(),
             thumb_order: VecDeque::with_capacity(MAX_MOD_THUMB_CACHE),
-            thumb_pending: HashSet::new(),
-            thumb_rx,
-            thumb_tx,
+            requests: ThumbQueue::default(),
         }
     }
 }
@@ -121,43 +271,39 @@ impl OfficialModUi {
     pub fn clear_thumbs(&mut self) {
         self.thumbs.clear();
         self.thumb_order.clear();
-        self.thumb_pending.clear();
+        self.requests.clear();
     }
 
     fn poll_thumbs(&mut self, ctx: &egui::Context) {
-        while let Ok((key, bytes)) = self.thumb_rx.try_recv() {
-            if let Ok(img) = image::load_from_memory(&bytes) {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let tex = ctx.load_texture(key.clone(), color, egui::TextureOptions::LINEAR);
-                if !self.thumbs.contains_key(&key) {
-                    while self.thumb_order.len() >= MAX_MOD_THUMB_CACHE {
-                        if let Some(evicted) = self.thumb_order.pop_front() {
-                            self.thumbs.remove(&evicted);
-                            self.thumb_pending.remove(&evicted);
-                        }
-                    }
-                    self.thumb_order.push_back(key.clone());
-                }
-                self.thumbs.insert(key, tex);
+        self.requests.poll(Instant::now(), |key, rgba| {
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = ctx.load_texture(key.clone(), color, egui::TextureOptions::LINEAR);
+            if self.thumb_order.len() >= MAX_MOD_THUMB_CACHE
+                && let Some(evicted) = self.thumb_order.pop_front()
+            {
+                self.thumbs.remove(&evicted);
             }
-        }
+            self.thumb_order.push_back(key.clone());
+            self.thumbs.insert(key, tex);
+        });
     }
 
     fn request_thumb(&mut self, ctx: &egui::Context, key: String, url: String) {
-        if self.thumbs.contains_key(&key) || !self.thumb_pending.insert(key.clone()) {
+        let poster = key.starts_with("poster:");
+        let Some((tx, generation)) = self.requests.reserve(key) else {
             return;
-        }
-        let tx = self.thumb_tx.clone();
+        };
         let repaint = ctx.clone();
         let _ = std::thread::Builder::new()
             .name("xingqi-thumb".into())
             .spawn(move || {
-                if let Ok(bytes) = catalog::fetch_url(&url, 2 * 1024 * 1024) {
-                    let _ = tx.send((key, bytes));
-                    repaint.request_repaint();
-                }
+                let result = catalog::fetch_url(&url, 2 * 1024 * 1024).ok().and_then(|bytes| {
+                    generation.upgrade()?;
+                    decode_thumb(&bytes, poster)
+                });
+                let _ = tx.send(result);
+                repaint.request_repaint();
             });
     }
 
@@ -308,34 +454,35 @@ impl OfficialModUi {
             &self.pet_catalog
         };
 
-        let items: Vec<(String, String)> = source_map
+        let items = source_map
             .iter()
             .filter(|(id, name)| {
                 query.is_empty()
                     || id.to_lowercase().contains(&query)
                     || name.to_lowercase().contains(&query)
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+            });
 
         const PER_PAGE: usize = 18;
-        let total_pages = items.len().div_ceil(PER_PAGE).max(1);
+        let count = if query.is_empty() { source_map.len() } else { items.clone().count() };
+        let total_pages = count.div_ceil(PER_PAGE).max(1);
         if self.page >= total_pages {
             self.page = total_pages - 1;
         }
         let start = self.page * PER_PAGE;
-        let end = (start + PER_PAGE).min(items.len());
 
         let mut preview_requests: Vec<(String, String)> = Vec::new();
         egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
-            for (id, name) in &items[start..end] {
+            for (id, name) in items.skip(start).take(PER_PAGE) {
                 let selected = self.selected_target_id == *id;
                 let key = if is_poster {
                     format!("poster:{id}")
                 } else {
                     format!("pet:{id}")
                 };
-                if !self.thumbs.contains_key(&key) {
+                if !self.thumbs.contains_key(&key)
+                    && preview_requests.len() + self.requests.jobs.len() < MAX_THUMB_JOBS
+                    && self.requests.can_request(&key)
+                {
                     if is_poster {
                         if let Some(ver) = self.poster_versions.get(id)
                             && let Some(url) = catalog::poster_url(id, ver)
@@ -371,7 +518,7 @@ impl OfficialModUi {
             if ui.add_enabled(self.page > 0, egui::Button::new("上一页")).clicked() {
                 self.page -= 1;
             }
-            ui.label(format!("第 {}/{} 页（共 {} 项）", self.page + 1, total_pages, items.len()));
+            ui.label(format!("第 {}/{} 页（共 {} 项）", self.page + 1, total_pages, count));
             if ui
                 .add_enabled(self.page + 1 < total_pages, egui::Button::new("下一页"))
                 .clicked()
@@ -411,7 +558,7 @@ impl OfficialModUi {
                 });
             }
             for (src, dst) in poster_mods {
-                let PosterMod::Official(target_id) = dst;
+                let PosterMod::Official(target_id) = dst else { continue };
                 ui.horizontal(|ui| {
                     ui.label(format!("官方海报：#{src} → #{target_id}"));
                     if ui.button("撤销").clicked() {

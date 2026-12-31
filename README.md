@@ -11,7 +11,15 @@
 
 ## 这个版本改了什么
 
-本仓库从 [星启 v0.6.0 的源码](https://github.com/LXE-nn/AolaLauncher/tree/b2c7e30ca3ad5cc64b0337c4440d465ca32d3914) 分支维护。当前优化集中在 **Windows 桌面端**，安卓代码沿用上游版本。这里是独立的社区项目，与百田无关，也不是 MyPro 官方源码。
+本仓库从 [星启 v0.6.0 的源码](https://github.com/LXE-nn/AolaLauncher/tree/b2c7e30ca3ad5cc64b0337c4440d465ca32d3914) 分支维护。当前维护 **Windows 桌面端** 和 **Android ARM64** 两个版本。这里是独立的社区项目，与百田无关，也不是 MyPro 官方源码。
+
+### Android ARM64
+
+安卓端已接入共用的 Ruffle 引擎，优化了高刷屏帧调度、切回前台时的帧统计、缩略图内存和画面触控对齐。原生库已通过 ARM64 交叉编译与 16 KB 加载段对齐检查。完整 APK 和真机表现尚待验证。
+
+[查看安卓构建步骤、离线测试和真机验收说明](AolaLauncherAndroid/README.md)
+
+### Windows 桌面端
 
 | 位置 | 改动 |
 | --- | --- |
@@ -21,7 +29,7 @@
 | 图片和内存 | 减少 RGBA 转换中的临时副本。动态战斗背景逐帧上传成功后释放对应的 CPU 像素，保留纹理供下次播放。 |
 | 对战头像 | 读盘、下载、缩放放到后台，最多同时处理 4 项。缓存最多保留 160 张纹理，优先淘汰最久没用的头像。 |
 
-### 怎么记录卡顿
+### Windows 端怎么记录卡顿
 
 1. 在 **F1 → 运行概览** 或顶部 **帧率** 菜单点 **记录 15 秒游戏性能**。
 2. 切回游戏，预热 2 秒后重复容易卡顿的操作。尽量使用相同的窗口尺寸、场景和画质，分别记录首次加载与缓存后的表现。
@@ -137,6 +145,7 @@
 
 | 路径 | 说明 |
 |---|---|
+| `AolaLauncherAndroid/` | 安卓界面、原生引擎和 [构建说明](AolaLauncherAndroid/README.md) |
 | `AolaLauncher/src/` | 启动器（Rust）：获取入口 SWF、拉起播放器、交接登录会话 |
 | `AolaLauncher/login/` | 登录窗（C# + WebView2），产物 `aola-login.exe` |
 | `AolaLauncher/workshop/` | 独立「改模工坊」（C# + WebView2），产物 `xingqi-workshop.exe` |

@@ -56,32 +56,58 @@ impl Default for AndroidMemoryGovernor {
     }
 }
 
+#[cfg(any(test, target_os = "android", target_os = "linux"))]
+fn statm_rss_bytes(statm: &str, page_size: i64) -> Option<u64> {
+    let page_size = u64::try_from(page_size).ok().filter(|&n| n > 0)?;
+    let resident = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(resident.saturating_mul(page_size))
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn libc_page_size() -> i64 {
+    #[cfg(target_os = "android")]
+    {
+        // SAFETY: sysconf takes a valid scalar selector and no pointers.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as i64 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // libc is a target-specific Cargo dependency on Android only.
+        unsafe extern "C" {
+            fn getpagesize() -> std::ffi::c_int;
+        }
+        // SAFETY: getpagesize takes no arguments and has no caller preconditions.
+        unsafe { i64::from(getpagesize()) }
+    }
+}
+
 pub fn read_process_rss_bytes() -> u64 {
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            let mut parts = statm.split_whitespace();
-            let _size_pages = parts.next();
-            if let Some(rss_pages_str) = parts.next()
-                && let Ok(rss_pages) = rss_pages_str.parse::<u64>()
-            {
-                // Android 15/16 devices may use 16 KB pages, older devices 4 KB; read via sysconf.
-                let page_size = unsafe { libc_page_size() };
-                return rss_pages.saturating_mul(page_size);
-            }
-        }
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+        static PAGE_SIZE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        return statm_rss_bytes(&statm, *PAGE_SIZE.get_or_init(libc_page_size)).unwrap_or(0);
     }
     0
 }
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
-unsafe fn libc_page_size() -> u64 {
-    static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PAGE_SIZE.get_or_init(|| {
-        // Parse `/proc/self/smaps_rollup` or fallback to standard 4096 if unavailable.
-        // On Android 16 (16 KB pages), `/proc/self/status` VmRSS is always reported in exact kB!
-        4096
-    })
+#[cfg(test)]
+mod rss_tests {
+    use super::statm_rss_bytes;
+
+    #[test]
+    fn resident_pages_are_scaled_by_the_running_kernel() {
+        let statm = "123456 46080 18 3 0 0 0\n";
+        assert_eq!(statm_rss_bytes(statm, 4096), Some(180 << 20));
+        assert_eq!(statm_rss_bytes(statm, 16384), Some(720 << 20));
+    }
+
+    #[test]
+    fn bad_page_sizes_and_missing_samples_do_not_become_huge_rss() {
+        assert_eq!(statm_rss_bytes("123 45", -1), None);
+        assert_eq!(statm_rss_bytes("123 45", 0), None);
+        assert_eq!(statm_rss_bytes("123", 4096), None);
+        assert_eq!(statm_rss_bytes("123 ? 20", 16384), None);
+    }
 }
 
 /// Prefer `/proc/self/status` `VmRSS:` (always reported in kB regardless of 4KB vs 16KB page size!).

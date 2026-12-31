@@ -29,9 +29,18 @@ fn http_client() -> Result<reqwest::blocking::Client> {
 pub fn fetch_url(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let resp = http_client()?.get(url).send().with_context(|| format!("请求 {url} 失败"))?;
     ensure!(resp.status().is_success(), "HTTP {}", resp.status());
-    let bytes = resp.bytes().context("读取响应体失败")?;
+    use std::io::Read;
+    if let Some(length) = resp.content_length() {
+        ensure!(length <= max_bytes as u64, "资源体积超出上限");
+    }
+    // Keep the limit even when the server omits Content-Length. Read one
+    // additional byte to distinguish an exact-size asset from a truncated one.
+    let mut bytes = Vec::new();
+    resp.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("读取响应体失败")?;
     ensure!(bytes.len() <= max_bytes, "资源体积超出上限");
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn fetch(path: &str, max_bytes: usize) -> Result<Vec<u8>> {

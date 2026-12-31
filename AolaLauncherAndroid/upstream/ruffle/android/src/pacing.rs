@@ -178,6 +178,7 @@ pub struct FractionalPacer {
     phase_ns: f64,
     last_vsync_ns: Option<i64>,
     last_target_fps: u32,
+    last_callback: Option<Instant>,
 }
 
 impl Default for FractionalPacer {
@@ -186,6 +187,7 @@ impl Default for FractionalPacer {
             phase_ns: 0.0,
             last_vsync_ns: None,
             last_target_fps: 0,
+            last_callback: None,
         }
     }
 }
@@ -194,11 +196,23 @@ impl FractionalPacer {
     pub fn reset(&mut self) {
         self.phase_ns = 0.0;
         self.last_vsync_ns = None;
+        self.last_callback = None;
+    }
+
+    // A logic wakeup must not undo a frame skipped by Choreographer. If the
+    // callback stream stops, allow the timer to take over after two refreshes.
+    pub fn needs_timer(&self, now: Instant, display_hz: f32) -> bool {
+        let period = Duration::from_secs_f64(2.0 / f64::from(display_hz.clamp(24.0, 360.0)));
+        self.last_callback.is_none_or(|t| now.saturating_duration_since(t) >= period)
     }
 
     /// Feed a Choreographer frame timestamp (nanoseconds) and effective target FPS.
     /// Returns `true` when this VSync tick should present a frame.
     pub fn on_vsync(&mut self, frame_time_nanos: i64, target_fps: u32, display_hz: f32) -> bool {
+        self.last_callback = Some(Instant::now());
+        if self.last_vsync_ns == Some(frame_time_nanos) {
+            return false;
+        }
         if target_fps == 0 {
             self.last_vsync_ns = Some(frame_time_nanos);
             self.last_target_fps = 0;
@@ -230,6 +244,12 @@ impl FractionalPacer {
         };
         self.last_vsync_ns = Some(frame_time_nanos);
 
+        // Re-anchor after a stall. Carrying half a frame of debt produces a
+        // burst just after a slow load, especially at 120 Hz -> 60 FPS.
+        if dt_ns > target_period_ns * 1.5 {
+            self.phase_ns = 0.0;
+            return true;
+        }
         self.phase_ns += dt_ns;
         // Tolerance of 0.35 * display_period absorbs minor Choreographer jitter without double-skip.
         if self.phase_ns + display_period_ns * 0.35 >= target_period_ns {
@@ -325,7 +345,9 @@ impl DynamicResController {
         let min_pct = cfg.min_scale_pct.clamp(50, 100);
         let max_pct = cfg.max_scale_pct.clamp(min_pct, 150);
         if self.current_scale_pct < min_pct || self.current_scale_pct > max_pct {
-            self.current_scale_pct = user_base_scale_pct.clamp(min_pct, max_pct);
+            let base = user_base_scale_pct.clamp(min_pct, max_pct);
+            self.reset(base);
+            return Some(base);
         }
 
         // Clamp single outliers so loading hitches never poison EMA.
@@ -389,6 +411,36 @@ impl DynamicResController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_waits_for_vsync_and_stalls_do_not_cause_bursts() {
+        let mut pacer = FractionalPacer::default();
+        assert!(pacer.needs_timer(Instant::now(), 120.0));
+        assert!(pacer.on_vsync(0, 60, 120.0));
+        let callback = pacer.last_callback.unwrap();
+        assert!(!pacer.needs_timer(callback + Duration::from_millis(12), 120.0));
+        assert!(pacer.needs_timer(callback + Duration::from_millis(17), 120.0));
+        assert!(!pacer.on_vsync(0, 60, 120.0));
+        assert!(pacer.on_vsync(150_000_000, 60, 120.0));
+        assert!(!pacer.on_vsync(158_333_333, 60, 120.0));
+        assert!(pacer.on_vsync(166_666_667, 60, 120.0));
+        pacer.reset();
+        assert!(pacer.needs_timer(Instant::now(), 120.0));
+    }
+
+    #[test]
+    fn out_of_range_scale_triggers_exactly_one_resize() {
+        let cfg = DynamicResConfig { enabled: true, ..Default::default() };
+        for (base, expected) in [(150, 100), (50, 75)] {
+            let mut ctrl = DynamicResController::default();
+            ctrl.reset(base);
+            let t = Instant::now();
+            assert_eq!(ctrl.update(t, 16.6, &cfg, base), Some(expected));
+            assert_eq!(ctrl.current_scale_pct(), expected);
+            assert_eq!(ctrl.update(t, 16.6, &cfg, base), None);
+            assert_eq!(ctrl.update(t, 16.6, &DynamicResConfig::default(), base), Some(base));
+        }
+    }
 
     #[test]
     fn high_refresh_120hz_follow_and_90fps_not_capped_at_60() {

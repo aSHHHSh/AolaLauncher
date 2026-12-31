@@ -34,7 +34,6 @@ const MAX_QUEUED_INPUT_EVENTS: usize = 256;
 #[derive(Clone)]
 pub struct TextureSnapshot {
     pub texture: wgpu::Texture,
-    pub generation: u64,
 }
 
 /// Lock-free / ultra-lightweight state shared between the 8 MB engine pthread and `android_main`.
@@ -137,7 +136,6 @@ fn extract_texture_snapshot(player: &mut Player) -> Option<TextureSnapshot> {
     let target = wgpu_backend.target();
     Some(TextureSnapshot {
         texture: target.texture.clone(),
-        generation: target.generation,
     })
 }
 

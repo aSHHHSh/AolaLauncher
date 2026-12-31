@@ -34,3 +34,4 @@ cfg.tmp
 *.keystore
 *.jks
 *.apk
+/AolaLauncherAndroid/android-app/app/src/main/assets/bench_motion.swf
