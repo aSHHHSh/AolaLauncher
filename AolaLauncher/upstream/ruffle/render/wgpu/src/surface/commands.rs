@@ -667,7 +667,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             smoothing,
             &self.descriptors.device,
             &self.descriptors.bind_layouts.bitmap,
-            bitmap.clone(),
+            &bitmap,
             &self.descriptors.bitmap_samplers,
         );
 
@@ -736,7 +736,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             true,
             &self.descriptors.device,
             &self.descriptors.bind_layouts.bitmap,
-            bitmap.clone(),
+            &bitmap,
             &self.descriptors.bitmap_samplers,
         );
         let pos_uv: Vec<PosUvVertex> = vertices
@@ -804,7 +804,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             false,
             &self.descriptors.device,
             &self.descriptors.bind_layouts.bitmap,
-            bitmap.clone(),
+            &bitmap,
             &self.descriptors.bitmap_samplers,
         );
         self.add_to_current(
@@ -860,7 +860,17 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                         }
                     });
                 }
-                DrawType::Bitmap { binds } => {
+                DrawType::Bitmap { handle, repeating, smoothed } => {
+                    // A bitmap fill can outlive the initial SR override. Re-select
+                    // the cached bind group after writes to this particular source.
+                    let binds = as_texture(handle).bind_group(
+                        *repeating,
+                        *smoothed,
+                        &self.descriptors.device,
+                        &self.descriptors.bind_layouts.bitmap,
+                        handle,
+                        &self.descriptors.bitmap_samplers,
+                    );
                     self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
                         DrawCommand::RenderTexture {
                             _texture: None,

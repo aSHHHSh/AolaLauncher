@@ -222,16 +222,14 @@ fn get_pipeline(device: &wgpu::Device) -> &'static SrRenderPipeline {
 
 /// Runs an in-process pure-f32 wgpu Render Pass to bake a 2x HD texture on the GPU.
 /// Requires zero storage textures, zero subprocesses, zero CPU readback.
-pub(crate) fn try_upscale_2x(
+pub(crate) fn upscale_2x(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     src_texture: &wgpu::Texture,
     width: u32,
     height: u32,
-) -> Option<wgpu::Texture> {
-    if !is_enabled() || !is_eligible(width, height) {
-        return None;
-    }
+) -> wgpu::Texture {
+    debug_assert!(is_eligible(width, height));
     let dst_w = width * 2;
     let dst_h = height * 2;
     let dst_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -284,7 +282,7 @@ pub(crate) fn try_upscale_2x(
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
-    Some(dst_texture)
+    dst_texture
 }
 
 #[derive(Debug)]

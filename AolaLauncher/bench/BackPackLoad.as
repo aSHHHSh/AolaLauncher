@@ -13,6 +13,9 @@ package {
     import flash.utils.getTimer;
 
     public class BackPackLoad extends MovieClip {
+        // 0 每次生成新图标，改为 3 可复测来回切换三页时的超分复用。
+        // 仍会销毁并重建 BitmapData，不保留上一页的实例。
+        private static const REPEAT_PAGES:int = 0;
         private static const COUNT:int = 72;
         private static const PERIOD:int = 750;
         private var grid:Sprite = new Sprite();
@@ -54,9 +57,10 @@ package {
                 old.bitmapData = null;
             }
             models = [];
+            var pageIndex:int = REPEAT_PAGES > 0 ? pages % REPEAT_PAGES : pages;
             var area:Rectangle;
             for (var i:int = 0; i < COUNT; i++) {
-                var id:int = pages * COUNT + i;
+                var id:int = pageIndex * COUNT + i;
                 var metadata:Object = { id:id, rank:1 + id % 100, attributes:[] };
                 for (var j:int = 0; j < 8; j++) {
                     metadata.attributes.push({ slot:j, stat:(id * 13 + j) % 499, visible:j < 4 });

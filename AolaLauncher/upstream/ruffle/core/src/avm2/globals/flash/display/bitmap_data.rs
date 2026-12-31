@@ -23,7 +23,7 @@ use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2::vector::VectorStorage;
 use crate::avm2_stub_method;
-use crate::bitmap::bitmap_data::{BitmapData, ChannelOptions, ThresholdOperation};
+use crate::bitmap::bitmap_data::{BitmapData, ChannelOptions, Color, ThresholdOperation};
 use crate::bitmap::bitmap_data::{BitmapDataDrawError, IBitmapDrawable};
 use crate::bitmap::is_size_valid;
 use crate::bitmap::operations::{self, EncodeOptions};
@@ -31,7 +31,7 @@ use crate::character::{Character, CompressedBitmap};
 use crate::ecma_conversions::round_to_even;
 use crate::swf::BlendMode;
 use image::ImageError;
-use ruffle_render::bitmap::PixelRegion;
+use ruffle_render::bitmap::{BitmapFormat, PixelRegion};
 use ruffle_render::filters::Filter;
 use ruffle_render::transform::Transform;
 use std::str::FromStr;
@@ -81,6 +81,19 @@ fn get_point_x_y<'gc>(
     Ok((x, y))
 }
 
+fn opaque_symbol_pixels(rgb: &[u8]) -> Vec<Color> {
+    rgb.chunks_exact(3)
+        .map(|c| Color::rgba(c[0], c[1], c[2], 255))
+        .collect()
+}
+
+#[test]
+fn opaque_symbol_expansion_keeps_channel_order() {
+    let pixels = opaque_symbol_pixels(&[1, 35, 157, 236, 5, 0]);
+    assert_eq!(pixels[0].to_bgra_u32(), 0xff01_239d);
+    assert_eq!(pixels[1].to_bgra_u32(), 0xffec_0500);
+}
+
 /// Copy the static data from a given Bitmap into a new BitmapData.
 ///
 /// `bd` is assumed to be an uninstantiated library symbol, associated with the
@@ -90,16 +103,19 @@ pub fn fill_bitmap_data_from_symbol<'gc>(
     bd: &CompressedBitmap,
 ) -> BitmapData<'gc> {
     let bitmap = bd.decode().expect("Failed to decode BitmapData");
-    BitmapData::new_with_pixels(
-        activation.context.gc_context,
-        bitmap.width(),
-        bitmap.height(),
-        true,
-        bitmap
-            .as_colors()
-            .map(crate::bitmap::bitmap_data::Color::from)
-            .collect(),
-    )
+    let mc = activation.context.gc_context;
+    let (width, height) = (bitmap.width(), bitmap.height());
+    // Symbol-backed AS3 BitmapData remains transparent even for opaque JPEGs.
+    // RGBA is already premultiplied. For RGB, expand once into the final pixels.
+    match bitmap.format() {
+        BitmapFormat::Rgba => {
+            BitmapData::new_with_rgba_bytes(mc, width, height, true, bitmap.data())
+        }
+        BitmapFormat::Rgb => {
+            BitmapData::new_with_pixels(mc, width, height, true, opaque_symbol_pixels(bitmap.data()))
+        }
+        _ => unreachable!("BitmapData symbols must decode to RGB or RGBA"),
+    }
 }
 
 /// Implements `flash.display.BitmapData`'s 'init' method (invoked from the AS3 constructor)

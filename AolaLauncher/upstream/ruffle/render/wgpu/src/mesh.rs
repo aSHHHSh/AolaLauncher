@@ -1,13 +1,13 @@
 use crate::backend::WgpuRenderBackend;
 use crate::target::RenderTarget;
-use crate::{Descriptors, GradientUniforms, PosColorVertex, PosUvVertex, as_texture};
+use crate::{Descriptors, GradientUniforms, PosColorVertex, PosUvVertex};
 use std::any::Any;
 use std::ops::Range;
 use wgpu::util::DeviceExt;
 
 use crate::buffer_builder::BufferBuilder;
 use ruffle_render::backend::{ShapeHandle, ShapeHandleImpl};
-use ruffle_render::bitmap::BitmapSource;
+use ruffle_render::bitmap::{BitmapHandle, BitmapSource};
 use ruffle_render::tessellator::{Bitmap, Draw as LyonDraw, DrawType as TessDrawType, Gradient};
 use swf::{CharacterId, GradientInterpolation};
 
@@ -183,7 +183,9 @@ pub enum PendingDrawType {
         bind_group_label: Option<String>,
     },
     Bitmap {
-        binds: BitmapBinds,
+        handle: BitmapHandle,
+        repeating: bool,
+        smoothed: bool,
     },
 }
 
@@ -220,18 +222,10 @@ impl PendingDrawType {
         backend: &mut WgpuRenderBackend<T>,
     ) -> Option<Self> {
         let handle = source.bitmap_handle(bitmap.bitmap_id, backend)?;
-        let texture = as_texture(&handle);
-        let binds = texture.bind_group(
-            bitmap.is_repeating,
-            bitmap.is_smoothed,
-            &backend.descriptors.device,
-            &backend.descriptors.bind_layouts.bitmap,
-            handle.clone(),
-            &backend.descriptors.bitmap_samplers,
-        );
-
         Some(PendingDrawType::Bitmap {
-            binds: binds.clone(),
+            handle,
+            repeating: bitmap.is_repeating,
+            smoothed: bitmap.is_smoothed,
         })
     }
 
@@ -279,7 +273,9 @@ impl PendingDrawType {
                     });
                 DrawType::Gradient { bind_group }
             }
-            PendingDrawType::Bitmap { binds } => DrawType::Bitmap { binds },
+            PendingDrawType::Bitmap { handle, repeating, smoothed } => {
+                DrawType::Bitmap { handle, repeating, smoothed }
+            }
         }
     }
 }
@@ -288,7 +284,7 @@ impl PendingDrawType {
 pub enum DrawType {
     Color,
     Gradient { bind_group: wgpu::BindGroup },
-    Bitmap { binds: BitmapBinds },
+    Bitmap { handle: BitmapHandle, repeating: bool, smoothed: bool },
 }
 
 #[derive(Debug)]

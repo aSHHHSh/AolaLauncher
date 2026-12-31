@@ -28,6 +28,7 @@ type Error = Box<dyn std::error::Error>;
 pub mod utils;
 
 pub mod aola_sr;
+mod icon_cache;
 mod bitmaps;
 mod context3d;
 mod globals;
@@ -384,7 +385,7 @@ impl Texture {
         smoothed: bool,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        handle: BitmapHandle,
+        handle: &BitmapHandle,
         samplers: &BitmapSamplers,
     ) -> &BitmapBinds {
         if !self.sr_invalidated.get()

@@ -9,6 +9,7 @@ use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, PixelRegion, PixelSnapping, SyncHandle,
 };
 use ruffle_wstr::WStr;
+use std::borrow::Cow;
 use std::cell::Ref;
 use std::fmt::Debug;
 use std::ops::{Deref, Range};
@@ -253,9 +254,8 @@ impl<'gc> BitmapData<'gc> {
         Self(data)
     }
 
-    /// Fast zero-copy-to-mmap path for static premultiplied RGBA bitmaps
-    /// (e.g. large dynamic skin frames), avoiding allocating a multi-megabyte
-    /// `Vec<Color>` and iterating pixel-by-pixel on the main thread.
+    /// Import premultiplied RGBA without converting through ActionScript BGRA.
+    /// Large Windows images can be mapped directly from the decoder's bytes.
     pub fn new_with_rgba_bytes(
         mc: &Mutation<'gc>,
         width: u32,
@@ -389,8 +389,29 @@ static BMD_COUNT: AtomicUsize = AtomicUsize::new(0);
 static BMD_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 static BMD_MAPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+// Creating a file and mapping it on the player thread for every 128×128 icon
+// stalls bursts of inventory loads. Keep the existing policy below 64 KiB and
+// at or above 1 MiB. In between, use the heap only while there is headroom.
 #[cfg(windows)]
 const BMD_MMAP_MIN_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
+const BMD_MMAP_LARGE_BYTES: usize = 1024 * 1024;
+#[cfg(windows)]
+const BMD_STATIC_HEAP_BUDGET: usize = 32 * 1024 * 1024;
+
+#[cfg(windows)]
+fn reserve_static_heap(heap: &AtomicUsize, bytes: usize) -> bool {
+    // Count all live BitmapData allocations against the admission budget.
+    // Mutable data and fallback after a mapping error must still be allowed.
+    let mut used = heap.load(Ordering::Relaxed);
+    while bytes <= BMD_STATIC_HEAP_BUDGET.saturating_sub(used) {
+        match heap.compare_exchange_weak(used, used + bytes, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => used = actual,
+        }
+    }
+    false
+}
 
 /// Returns `(live_bitmap_data_count, heap_pixel_bytes, mmap_pixel_bytes)`.
 pub fn bitmap_data_stats() -> (usize, usize, usize) {
@@ -432,44 +453,50 @@ impl PixelStorage {
     }
 
     fn from_static_rgba_bytes(rgba: &[u8]) -> Self {
-        #[cfg(windows)]
-        {
-            if rgba.len() >= BMD_MMAP_MIN_BYTES
-                && rgba.len() % 4 == 0
-                && let Some(mapped) =
-                    ruffle_common::tag_utils::win_mmap::MmapSwfBuf::try_from_slice(rgba)
-            {
-                BMD_COUNT.fetch_add(1, Ordering::Relaxed);
-                BMD_MAPPED_BYTES.fetch_add(rgba.len(), Ordering::Relaxed);
-                return Self::Mapped(mapped);
-            }
-        }
-        let pixels: Vec<Color> = rgba
-            .chunks_exact(4)
-            .map(|c| Color::rgba(c[0], c[1], c[2], c[3]))
-            .collect();
-        Self::from_heap(pixels)
+        // Color is Pod in RGBA order, but a byte slice can be unaligned.
+        let pixels = match bytemuck::try_cast_slice::<u8, Color>(rgba) {
+            Ok(colors) => Cow::Borrowed(colors),
+            Err(_) => Cow::Owned(
+                rgba.chunks_exact(4)
+                    .map(|c| Color::rgba(c[0], c[1], c[2], c[3]))
+                    .collect(),
+            ),
+        };
+        Self::from_static_pixels(pixels)
     }
 
-    fn from_static_pixels(pixels: Vec<Color>) -> Self {
+    fn from_static_pixels(pixels: Cow<'_, [Color]>) -> Self {
         #[cfg(windows)]
-        {
-            let byte_len = pixels.len() * std::mem::size_of::<Color>();
-            if byte_len >= BMD_MMAP_MIN_BYTES
-                && let Some(mapped) = ruffle_common::tag_utils::win_mmap::MmapSwfBuf::try_from_slice(
-                    bytemuck::cast_slice(&pixels),
+        let byte_len = std::mem::size_of_val(pixels.as_ref());
+        #[cfg(windows)]
+        if byte_len >= BMD_MMAP_MIN_BYTES {
+            let mut pixels = pixels;
+            // Avoid copying borrowed pixels when already over budget. The
+            // reservation below rechecks with the actual Vec capacity.
+            if byte_len < BMD_MMAP_LARGE_BYTES
+                && BMD_HEAP_BYTES.load(Ordering::Relaxed) <= BMD_STATIC_HEAP_BUDGET - byte_len
+                && reserve_static_heap(
+                    &BMD_HEAP_BYTES,
+                    pixels.to_mut().capacity() * std::mem::size_of::<Color>(),
                 )
             {
+                BMD_COUNT.fetch_add(1, Ordering::Relaxed);
+                return Self::Heap(pixels.into_owned());
+            }
+            if let Some(mapped) = ruffle_common::tag_utils::win_mmap::MmapSwfBuf::try_from_slice(
+                Color::slice_as_rgba(&pixels),
+            ) {
                 BMD_COUNT.fetch_add(1, Ordering::Relaxed);
                 BMD_MAPPED_BYTES.fetch_add(byte_len, Ordering::Relaxed);
                 return Self::Mapped(mapped);
             }
+            return Self::from_heap(pixels.into_owned());
         }
-        Self::from_heap(pixels)
+        Self::from_heap(pixels.into_owned())
     }
 
     fn clone_storage(&self) -> Self {
-        Self::from_static_pixels(self.as_slice().to_vec())
+        Self::from_static_pixels(Cow::Borrowed(self.as_slice()))
     }
 
     #[inline]
@@ -484,12 +511,9 @@ impl PixelStorage {
     fn as_vec_mut(&mut self) -> &mut Vec<Color> {
         #[cfg(windows)]
         if let Self::Mapped(m) = self {
-            let old_bytes = m.as_slice().len();
-            let vec: Vec<Color> = bytemuck::cast_slice(m.as_slice()).to_vec();
-            let new_bytes = vec.capacity() * std::mem::size_of::<Color>();
-            BMD_MAPPED_BYTES.fetch_sub(old_bytes, Ordering::Relaxed);
-            BMD_HEAP_BYTES.fetch_add(new_bytes, Ordering::Relaxed);
-            *self = Self::Heap(vec);
+            let pixels = bytemuck::cast_slice(m.as_slice()).to_vec();
+            // Assignment drops the mapping and its counters exactly once.
+            *self = Self::from_heap(pixels);
         }
         match self {
             Self::Heap(v) => v,
@@ -526,6 +550,65 @@ impl Drop for PixelStorage {
                     BMD_MAPPED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pixel_storage_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn static_heap_admission_stops_at_the_budget() {
+        let heap = AtomicUsize::new(BMD_STATIC_HEAP_BUDGET - BMD_MMAP_MIN_BYTES);
+        assert!(reserve_static_heap(&heap, BMD_MMAP_MIN_BYTES));
+        assert!(!reserve_static_heap(&heap, BMD_MMAP_MIN_BYTES));
+        assert!(!reserve_static_heap(&heap, usize::MAX));
+        assert_eq!(heap.load(Ordering::Relaxed), BMD_STATIC_HEAP_BUDGET);
+    }
+
+    #[test]
+    fn static_pixels_are_independent_and_accounted_for_once() {
+        let before = bitmap_data_stats();
+        let color = Color::rgba(5, 36, 91, 127);
+        let changed = Color::rgba(201, 90, 17, 255);
+        {
+            let source = vec![color; 128 * 128];
+            let bytes = Color::slice_as_rgba(&source);
+            let icon = PixelStorage::from_static_rgba_bytes(bytes);
+            assert!(matches!(icon, PixelStorage::Heap(_)));
+            let mut cloned = icon.clone_storage();
+            cloned.as_vec_mut()[0] = changed;
+            assert_eq!(icon.as_slice(), source.as_slice());
+            assert_eq!(cloned[0], changed);
+            assert_eq!(cloned[1], color);
+
+            // Force a one-byte offset from a guaranteed four-byte boundary.
+            let mut aligned = [0_u32; 3];
+            let unaligned = bytemuck::cast_slice_mut::<u32, u8>(&mut aligned);
+            unaligned[1..9].copy_from_slice(&bytes[..8]);
+            let odd = PixelStorage::from_static_rgba_bytes(&unaligned[1..9]);
+            assert_eq!(odd.as_slice(), &[color, color]);
+        }
+        assert_eq!(bitmap_data_stats(), before);
+
+        #[cfg(windows)]
+        {
+            let source = vec![color; 512 * 512];
+            let bytes = Color::slice_as_rgba(&source);
+            let mut large = PixelStorage::from_static_rgba_bytes(bytes);
+            assert!(matches!(large, PixelStorage::Mapped(_)));
+            let (count, heap, mapped) = before;
+            assert_eq!(bitmap_data_stats(), (count + 1, heap, mapped + bytes.len()));
+            large.as_vec_mut()[0] = changed;
+            large.as_vec_mut()[1] = changed;
+            assert_eq!(bitmap_data_stats(), (count + 1, heap + bytes.len(), mapped));
+            assert_eq!(large[0], changed);
+            assert_eq!(large[2], color);
+            assert_eq!(source[0], color);
+            drop(large);
+            assert_eq!(bitmap_data_stats(), before);
         }
     }
 }
@@ -967,7 +1050,7 @@ impl<'gc> BitmapRawData<'gc> {
         pixels: Vec<Color>,
     ) -> Self {
         Self {
-            pixels: PixelStorage::from_static_pixels(pixels),
+            pixels: PixelStorage::from_static_pixels(Cow::Owned(pixels)),
             width,
             height,
             transparency,

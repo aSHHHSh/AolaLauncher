@@ -315,6 +315,24 @@ enum RunState {
     Stepping,
 }
 
+/// One synchronous player reclaim. Times exclude the desktop allocator purge.
+pub struct MemoryReclaimStats {
+    pub evicted_meshes: usize,
+    pub evicted_bitmaps: usize,
+    pub evicted_verified: usize,
+    pub evicted_verified_bytes: usize,
+    pub gc_before: usize,
+    pub gc_after: usize,
+    pub movies: usize,
+    pub swf_bytes: usize,
+    pub bmd_count: usize,
+    pub bmd_heap_bytes: usize,
+    pub bmd_mapped_bytes: usize,
+    pub cache_sweep_us: u64,
+    pub movie_stats_us: u64,
+    pub gc_us: u64,
+}
+
 pub struct Player {
     /// The version of the player we're emulating.
     ///
@@ -674,10 +692,7 @@ impl Player {
     }
 
     /// Explicit or pressure-triggered full reclaim, separate from incremental maintenance.
-    pub fn run_memory_reclaim(
-        &mut self,
-        aggressive: bool,
-    ) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) {
+    pub fn run_memory_reclaim(&mut self, aggressive: bool) -> MemoryReclaimStats {
         let reclaim_start = std::time::Instant::now();
         let now_ms = crate::aola_display_cache::sample_clock();
         let idle_ms = if aggressive { 6_000 } else { 30_000 };
@@ -691,6 +706,7 @@ impl Player {
             movies,
             unique_movies,
             swf_bytes,
+            cache_sweep_us,
         ) = self.gc_arena.borrow_mut().mutate_root(|mc, root| {
             let mut data = root.data.borrow_mut(mc);
             let (m, b) = data
@@ -705,26 +721,30 @@ impl Player {
                 (0, 0)
             };
             data.library.sweep_font_caches();
-            let mut films = 0usize;
+            let cache_sweep_us = reclaim_start.elapsed().as_micros() as u64;
+            // Keep the cheap movie handles alive so the set can borrow each URL.
+            // Both collections are released before GC, without cloning URL strings.
+            let films: Vec<_> = data.library.known_movies(mc).collect();
+            let mut unique_urls = std::collections::HashSet::with_capacity(films.len());
             let mut bytes = 0usize;
-            let mut unique_urls = std::collections::HashSet::new();
-            for movie in data.library.known_movies(mc) {
-                films += 1;
+            for movie in &films {
                 bytes = bytes.saturating_add(movie.data().len());
-                unique_urls.insert(movie.url().to_string());
+                unique_urls.insert(movie.url());
             }
             (
                 m,
                 b.saturating_add(spine_gpu_evicted),
                 vm,
                 vb,
-                films,
+                films.len(),
                 unique_urls.len(),
                 bytes,
+                cache_sweep_us,
             )
         });
 
         let gc_start = std::time::Instant::now();
+        let before_gc_us = gc_start.duration_since(reclaim_start).as_micros() as u64;
         let mut arena = self.gc_arena.borrow_mut();
         let gc_before = arena.metrics().total_gc_count();
         if aggressive {
@@ -758,7 +778,7 @@ impl Player {
             bmd_mapped_bytes as u64,
         );
         crate::aola_telemetry::record_reclaim_us(reclaim_start.elapsed().as_micros() as u64);
-        (
+        MemoryReclaimStats {
             evicted_meshes,
             evicted_bitmaps,
             evicted_verified,
@@ -770,7 +790,10 @@ impl Player {
             bmd_count,
             bmd_heap_bytes,
             bmd_mapped_bytes,
-        )
+            cache_sweep_us,
+            movie_stats_us: before_gc_us.saturating_sub(cache_sweep_us),
+            gc_us,
+        }
     }
 
     pub fn set_local_playback_rate(&mut self, rate: f64) {

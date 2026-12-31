@@ -24,7 +24,9 @@ const PRESSURE_EXIT_PM_MB: u64 = 3400;
 
 const OS_PRESSURE_ENTER_LOAD: u32 = 82;
 const OS_PRESSURE_EXIT_LOAD: u32 = 75;
-const OS_EMERGENCY_ENTER_LOAD: u32 = 90;
+// With several GiB still available, keep the interaction guard and incremental
+// GC. Low physical or commit headroom still triggers emergency work at any load.
+const OS_EMERGENCY_ENTER_LOAD: u32 = 95;
 const COMMIT_RESERVE_MB: u64 = 1024;
 const OS_EMERGENCY_AVAIL_MB: u64 = 1024;
 
@@ -265,12 +267,37 @@ mod working_set_tests {
         let state = |prev, pm, load, free, commit| {
             next_state_with_hysteresis(prev, pm, load, free, commit, 0)
         };
-        assert_eq!(state(Normal, 7646, 90, 3001, 4096), Emergency);
+        assert_eq!(state(Normal, 7646, 90, 3001, 4096), Pressure);
         assert_eq!(state(Emergency, 7768, 75, 7852, 4096), Pressure);
         assert_eq!(state(Pressure, 9728, 83, 5059, 4096), Pressure);
         assert_eq!(state(Pressure, 9728, 83, 5059, 512), Emergency);
         assert_eq!(state(Normal, 2000, 80, 800, 4096), Emergency);
         assert_eq!(state(Pressure, 3200, 70, 6000, 4096), Normal);
+    }
+
+    #[test]
+    fn high_load_with_headroom_uses_pressure_mode() {
+        use GovernorState::*;
+        for load in 90..=94 {
+            for previous in [Normal, Pressure, Emergency] {
+                assert_eq!(
+                    next_state_with_hysteresis(previous, 7646, load, 2600, 6800, 0),
+                    Pressure
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn emergency_triggers_at_each_reserve_boundary() {
+        use GovernorState::*;
+        let state = |load, free, commit| {
+            next_state_with_hysteresis(Pressure, 4000, load, free, commit, 0)
+        };
+        assert_eq!(state(94, 1025, 1025), Pressure);
+        assert_eq!(state(95, 2600, 6800), Emergency);
+        assert_eq!(state(91, 1024, 6800), Emergency);
+        assert_eq!(state(91, 2600, 1024), Emergency);
     }
 
     #[test]
@@ -446,26 +473,18 @@ pub fn tick(player_controller: &PlayerController) {
         return;
     };
     let reclaim_start = Instant::now();
-    let (
-        evicted_meshes,
-        evicted_bitmaps,
-        evicted_verified,
-        evicted_verified_bytes,
-        gc_before,
-        gc_after,
-        movies,
-        swf_bytes,
-        bmd_count,
-        bmd_heap_bytes,
-        bmd_mapped_bytes,
-    ) = player.run_memory_reclaim(aggressive);
+    let reclaim = player.run_memory_reclaim(aggressive);
     drop(player);
 
     // GC object counts are not cycle counts. Let normal allocator purging
     // handle routine maintenance instead of forcing collection on the UI thread.
-    if aggressive || manual_reclaim {
+    let allocator_purge_us = if aggressive || manual_reclaim {
+        let start = Instant::now();
         purge_allocator();
-    }
+        start.elapsed().as_micros() as u64
+    } else {
+        0
+    };
     let elapsed = reclaim_start.elapsed();
     crate::perf::record_phase(crate::perf::Phase::Reclaim, elapsed);
     let reclaim_us = elapsed.as_micros() as u64;
@@ -485,7 +504,8 @@ pub fn tick(player_controller: &PlayerController) {
     RUNTIME.with_borrow_mut(|rt| {
         rt.last_reclaim = Some(now);
         rt.deferred_since = None;
-        if evicted_meshes + evicted_bitmaps + evicted_verified == 0 && pm_reclaimed_mb < 32 {
+        let evicted = reclaim.evicted_meshes + reclaim.evicted_bitmaps + reclaim.evicted_verified;
+        if evicted == 0 && pm_reclaimed_mb < 32 {
             rt.low_yield_streak = rt.low_yield_streak.saturating_add(1).min(8);
         } else {
             rt.low_yield_streak = 0;
@@ -496,6 +516,10 @@ pub fn tick(player_controller: &PlayerController) {
         target: "aola_mem_summary",
         kind = "memory_governor",
         reclaim_us,
+        cache_sweep_us = reclaim.cache_sweep_us,
+        movie_stats_us = reclaim.movie_stats_us,
+        gc_us = reclaim.gc_us,
+        allocator_purge_us,
         state = ruffle_core::aola_telemetry::governor_state_label(state as u64),
         aggressive,
         trimmed_ws,
@@ -508,17 +532,17 @@ pub fn tick(player_controller: &PlayerController) {
         ws_before_mb,
         ws_after_mb,
         page_faults = pf_after,
-        movies,
-        swf_mb = swf_bytes / (1024 * 1024),
-        bmd_count,
-        bmd_heap_mb = bmd_heap_bytes / (1024 * 1024),
-        bmd_mapped_mb = bmd_mapped_bytes / (1024 * 1024),
-        evicted_meshes,
-        evicted_bitmaps,
-        evicted_verified,
-        evicted_verified_bytes,
-        gc_before,
-        gc_after,
+        movies = reclaim.movies,
+        swf_mb = reclaim.swf_bytes / (1024 * 1024),
+        bmd_count = reclaim.bmd_count,
+        bmd_heap_mb = reclaim.bmd_heap_bytes / (1024 * 1024),
+        bmd_mapped_mb = reclaim.bmd_mapped_bytes / (1024 * 1024),
+        evicted_meshes = reclaim.evicted_meshes,
+        evicted_bitmaps = reclaim.evicted_bitmaps,
+        evicted_verified = reclaim.evicted_verified,
+        evicted_verified_bytes = reclaim.evicted_verified_bytes,
+        gc_before = reclaim.gc_before,
+        gc_after = reclaim.gc_after,
         "memory governor cycle"
     );
 }

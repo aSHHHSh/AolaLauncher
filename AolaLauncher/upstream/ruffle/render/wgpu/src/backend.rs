@@ -82,7 +82,9 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
+    sr_cache: crate::icon_cache::IconCache<wgpu::Texture>,
     sr_icons_since_sample: u64,
+    sr_hits_since_sample: u64,
     profiler: GpuProfiler,
 }
 
@@ -281,7 +283,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
             chunk_buffers,
             active_frame,
+            sr_cache: Default::default(),
             sr_icons_since_sample: 0,
+            sr_hits_since_sample: 0,
             profiler,
         })
     }
@@ -601,6 +605,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         for entry in cache_entries {
             let texture = as_texture(&entry.handle);
+            texture.invalidate_sr();
             let tex_w = texture.texture.width();
             let tex_h = texture.texture.height();
             // Use full MSAA for small/medium offscreen caches (text with GlowFilter,
@@ -718,6 +723,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
+        self.sr_cache.end_frame();
         static EXPIRE_IDLE_TEXTURES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("AOLA_IDLE_TEXTURE_EXPIRY").is_none_or(|value| value != "0")
         });
@@ -742,6 +748,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     return;
                 }
                 last.set(Some(now));
+                let sr_icons = std::mem::take(&mut self.sr_icons_since_sample);
+                let sr_hits = std::mem::take(&mut self.sr_hits_since_sample);
+                let sr_cache_kib = self.sr_cache.bytes() / 1024;
                 let report = self.descriptors.device.generate_allocator_report();
                 let (pooled_textures, pooled_texture_bytes) = self.texture_pool.available_texture_stats();
                 let (offscreen_textures, offscreen_texture_bytes) = self.offscreen_texture_pool.available_texture_stats();
@@ -750,6 +759,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 if full_probe {
                     tracing::info!(
                         target: "aola_memory", kind = "render",
+                        sr_icons, sr_hits, sr_cache_kib,
                         api = ?self.descriptors.backend,
                         width = self.target.width(), height = self.target.height(),
                         meshes = crate::GPU_STATS.mesh_count.load(ord),
@@ -770,7 +780,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     tracing::info!(
                         target: "aola_mem_summary", kind = "render",
                         api = ?self.descriptors.backend,
-                        sr_icons = std::mem::take(&mut self.sr_icons_since_sample),
+                        sr_icons, sr_hits, sr_cache_kib,
                         meshes = crate::GPU_STATS.mesh_count.load(ord),
                         mesh_mb = crate::GPU_STATS.mesh_buf_bytes.load(ord) / (1024 * 1024),
                         bitmap_tex = crate::GPU_STATS.bitmap_count.load(ord),
@@ -846,22 +856,33 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             extent,
         );
 
+        let size = (extent.width, extent.height);
         let sr_hd = if !crate::aola_sr::is_in_battle()
-            && crate::aola_sr::is_eligible(extent.width, extent.height)
+            && crate::aola_sr::is_eligible(size.0, size.1)
+            && crate::aola_sr::is_enabled()
             && bitmap.data().chunks_exact(4).any(|px| px[3] > 0)
         {
-            crate::aola_sr::try_upscale_2x(
-                &self.descriptors.device,
-                &mut self.active_frame.command_encoder,
-                &texture,
-                extent.width,
-                extent.height,
-            )
+            if let Some(hd) = self.sr_cache.get(size, bitmap.data()) {
+                self.sr_hits_since_sample += 1;
+                Some(hd.clone())
+            } else {
+                let hd = crate::aola_sr::upscale_2x(
+                    &self.descriptors.device,
+                    &mut self.active_frame.command_encoder,
+                    &texture,
+                    size.0,
+                    size.1,
+                );
+                self.sr_icons_since_sample += 1;
+                self.sr_cache.insert(size, bitmap.data(), hd.clone());
+                Some(hd)
+            }
         } else {
             None
         };
         let tex_arc = Arc::new(Texture::with_kind(texture, crate::TextureKind::Bitmap));
         if let Some(hd_tex) = sr_hd {
+            // Hits still upload independent source pixels, so count both hits and misses.
             // Only new textures are batched. update_texture retains its explicit
             // flush before overwriting a texture that pending draws might read.
             // Keep upload staging bounded during inventory bursts. A full
@@ -870,7 +891,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             if self.active_frame.draws_since_flush >= 8 {
                 self.active_frame.submit_direct(&self.descriptors);
             }
-            self.sr_icons_since_sample += 1;
             tex_arc.install_sr_texture(hd_tex);
         }
         let handle = BitmapHandle(tex_arc);
@@ -1065,6 +1085,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return None;
         }
 
+        dest_texture.invalidate_sr();
         self.active_frame.command_encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: applied_filter.color_texture(),
@@ -1210,6 +1231,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             &FilterSource::for_entire_texture(&target_texture.texture),
         )?;
 
+        target_texture.invalidate_sr();
         let index = Some(self.active_frame.submit_for_target(
             &self.descriptors,
             &texture_target,
