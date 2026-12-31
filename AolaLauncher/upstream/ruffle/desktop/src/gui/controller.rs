@@ -361,6 +361,11 @@ impl GuiController {
 
     #[must_use]
     pub fn handle_event(&mut self, event: &WindowEvent) -> bool {
+        self.handle_main_event(event, None)
+    }
+
+    #[must_use]
+    pub fn handle_main_event(&mut self, event: &WindowEvent, deferred: Option<&mut bool>) -> bool {
         if let WindowEvent::Resized(size) = &event {
             self.resize(*size);
         }
@@ -385,7 +390,11 @@ impl GuiController {
 
         let response = self.egui_winit.on_window_event(&self.window, event);
         if response.repaint {
-            self.window.request_redraw();
+            if let Some(pending) = deferred && !response.consumed {
+                *pending = true;
+            } else {
+                self.window.request_redraw();
+            }
         }
         response.consumed
     }
@@ -487,21 +496,23 @@ impl GuiController {
         }
     }
 
-    pub fn render(&mut self, player: Option<MutexGuard<Player>>) {
+    pub fn render(&mut self, player: Option<MutexGuard<Player>>, redraw: Instant, fps: u16) {
         #[cfg(windows)]
         if player.is_some(){crate::aola_mod_ui::play_cutin(&self.window);}
-        self.render_window(player, None);
+        self.render_window(player, None, Some((redraw, fps)));
     }
 
     pub fn render_control_panel(&mut self, events: &EventLoopProxy<RuffleEvent>) {
-        self.render_window(None, Some(events));
+        self.render_window(None, Some(events), None);
     }
 
     fn render_window(
         &mut self,
         mut player: Option<MutexGuard<Player>>,
         panel_events: Option<&EventLoopProxy<RuffleEvent>>,
+        main_timing: Option<(Instant, u16)>,
     ) {
+        let acquire = Instant::now();
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
             wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
@@ -554,6 +565,7 @@ impl GuiController {
                 .set_target(&self.descriptors.device, None);
         }
 
+        let acquired = Instant::now();
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         let show_menu = self.window.fullscreen().is_none() && !self.no_gui;
         let mut full_output = self.egui_winit.egui_ctx().run_ui(raw_input, |ui| {
@@ -685,6 +697,7 @@ impl GuiController {
             }
         }
 
+        let submit = Instant::now();
         command_buffers.push(encoder.finish());
         self.descriptors.queue.submit(command_buffers);
 
@@ -697,8 +710,12 @@ impl GuiController {
 
         self.window.pre_present_notify();
         self.descriptors.queue.present(surface_texture);
-        if panel_events.is_none() && !self.appearance_window {
-            crate::perf::presented(&self.window);
+        if let Some((redraw, fps)) = main_timing {
+            let presented = Instant::now();
+            crate::present_stats::record(crate::present_stats::PresentTimes {
+                redraw, acquire, acquired, submit, presented,
+            }, fps);
+            crate::perf::presented(&self.window, presented);
         }
         #[cfg(feature = "tracy")]
         tracing_tracy::client::frame_mark();

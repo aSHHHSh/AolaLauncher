@@ -64,6 +64,7 @@ try {
 }
 if ($OutputDirectory) { $package = $OutputDirectory }
 $dist = New-Item -Force -ItemType Directory $package
+Copy-Item -LiteralPath "$PSScriptRoot/xingqi-dx12-60.cmd" -Destination $dist.FullName -Force
 $files = foreach ($source in @("target/$folder/aola-launcher.exe","$ruffle/target/$folder/ruffle_desktop.exe")) {
     $name = if ((Split-Path -Leaf $source) -eq 'aola-launcher.exe') { 'xingqi-launcher.exe' } else { Split-Path -Leaf $source }
     Copy-Item -LiteralPath $source -Destination (Join-Path $dist.FullName $name) -Force

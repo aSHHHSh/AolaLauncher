@@ -34,7 +34,11 @@ fn name_launcher_console() {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let bin = env::current_exe()?.parent().ok_or("找不到程序目录")?.join("ruffle_desktop.exe");
-    match args.as_slice() {
+    let (dx12_60, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--dx12-60" => (true, rest),
+        rest => (false, rest),
+    };
+    match args {
         [cmd, file, rest @ ..] if cmd == "replay" => {
             let selected = match rest {
                 [] => None,
@@ -125,7 +129,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 filter.to_owned()
             };
             let mut player = Command::new(bin);
-            configure_player(&mut player);
+            configure_player(&mut player, dx12_60);
             player.env("AOLA_LOGIN_STAGE_LOG",&log).env("AOLA_START_URL",&movie)
                 .env("AOLA_START_FILE",&file)
                 .env_remove("AOLA_SESSION_STDIN")
@@ -152,7 +156,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             fs::create_dir_all(&run)?;
             let log = fs::File::create(run.join("ruffle.log"))?;
             let mut player = Command::new(bin);
-            configure_player(&mut player);
+            configure_player(&mut player, dx12_60);
             player
                 .env("AOLA_LOCAL_UI", "1")
                 .env("AOLA_LOGIN_STAGE_LOG", run.join("stages.log"))
@@ -174,7 +178,7 @@ fn memory_probe_enabled() -> bool {
     env::var_os("AOLA_MEMORY_PROBE").is_some_and(|value| value == "1")
 }
 
-fn configure_player(player: &mut Command) {
+fn configure_player(player: &mut Command, dx12_60: bool) {
     if cfg!(windows) && env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
         player.env("MIMALLOC_PURGE_DELAY", "0");
     }
@@ -187,7 +191,9 @@ fn configure_player(player: &mut Command) {
             player.env(key, value);
         }
     }
-    if memory_probe_enabled() {
+    if dx12_60 {
+        player.args(["--graphics", "dx12"]).env("XINGQI_SESSION_FPS", "60");
+    } else if memory_probe_enabled() {
         if let Some(backend) = env::var("AOLA_DIAGNOSTIC_GRAPHICS").ok()
             .filter(|backend| matches!(backend.as_str(), "dx12" | "vulkan" | "gl"))
         {
@@ -196,10 +202,23 @@ fn configure_player(player: &mut Command) {
     }
 }
 
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn dx12_session_has_an_explicit_backend_and_a_temporary_display_target() {
+        let mut player = Command::new("ruffle_desktop.exe");
+        configure_player(&mut player, true);
+        assert!(player.get_args().eq(["--graphics", "dx12"]));
+        assert!(player.get_envs().any(|(k, v)| k == "XINGQI_SESSION_FPS" && v.is_some_and(|v| v == "60")));
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => { eprintln!("{e}"); if env::args_os().len()==1 {
+        Err(e) => { eprintln!("{e}"); if env::args_os().len()==1 || env::args_os().nth(1).is_some_and(|v| v=="--dx12-60") {
             eprintln!("请检查网络，按回车关闭后重新双击启动器重试。");
             let _=std::io::stdin().read_line(&mut String::new());
         } ExitCode::FAILURE }

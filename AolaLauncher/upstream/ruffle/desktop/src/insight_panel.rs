@@ -1522,7 +1522,7 @@ fn show_graphics_page(
             ));
             let mut smart_ws = crate::aola_memory_governor::is_smart_ws_trim_enabled();
             if ui
-                .checkbox(&mut smart_ws, "退战/切图自动精简工作集")
+                .checkbox(&mut smart_ws, "最小化满 60 秒后精简工作集")
                 .changed()
             {
                 crate::aola_memory_governor::set_smart_ws_trim_enabled(smart_ws);

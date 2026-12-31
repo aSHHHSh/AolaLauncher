@@ -35,15 +35,9 @@ const OS_EMERGENCY_ENTER_LOAD: u32 = 90;
 const OS_EMERGENCY_EXIT_LOAD: u32 = 84;
 const OS_EMERGENCY_AVAIL_MB: u64 = 1024;
 
-// Working-set trim policy (NO blind rapid foreground timer!):
-// Triggers on battle exit / map switch (cooldown 90s, WS >= 1200MB), long-session idle
-// fallback (20m, WS >= 1400MB, out of battle), minimized >= 60s, OS memory pressure, or manual click.
+// Do not page out the active scene on a map change or battle exit.
 const MINIMIZED_TRIM_DELAY: Duration = Duration::from_secs(60);
 const MINIMIZED_TRIM_COOLDOWN: Duration = Duration::from_secs(300);
-const TRANSITION_TRIM_COOLDOWN: Duration = Duration::from_secs(45);
-const TRANSITION_TRIM_WS_MB: u64 = 900;
-const LONG_SESSION_TRIM_INTERVAL: Duration = Duration::from_secs(1200);
-const LONG_SESSION_TRIM_WS_MB: u64 = 1400;
 const OS_PRESSURE_TRIM_LOAD: u32 = 88;
 const OS_PRESSURE_TRIM_AVAIL_MB: u64 = 1536;
 const OS_PRESSURE_TRIM_COOLDOWN: Duration = Duration::from_secs(120);
@@ -166,9 +160,8 @@ mod win_mem {
     }
 
     pub fn trim_cold_working_set() {
-        unsafe {
-            let _ = K32EmptyWorkingSet(GetCurrentProcess());
-        }
+        let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+        tracing::info!(target: "aola_mem_summary", kind = "working_set_trim", ok, "working set trim");
     }
 
     /// Returns `(working_set_bytes, private_bytes, page_fault_count)`.
@@ -238,6 +231,35 @@ fn next_state_with_hysteresis(
     }
 }
 
+fn auto_trim_due(
+    enabled: bool,
+    minimized_for: Option<Duration>,
+    pressure: bool,
+    since_trim: Option<Duration>,
+) -> bool {
+    let cooled = |cooldown| since_trim.is_none_or(|d| d >= cooldown);
+    (pressure && cooled(OS_PRESSURE_TRIM_COOLDOWN))
+        || (enabled && minimized_for.is_some_and(|d| d >= MINIMIZED_TRIM_DELAY)
+            && cooled(MINIMIZED_TRIM_COOLDOWN))
+}
+
+#[cfg(test)]
+mod working_set_tests {
+    use super::*;
+
+    #[test]
+    fn normal_foreground_never_forces_out_active_pages() {
+        assert!(!auto_trim_due(true, None, false, None));
+        assert!(!auto_trim_due(true, None, false, Some(Duration::from_secs(3600))));
+        assert!(!auto_trim_due(true, Some(Duration::from_secs(59)), false, None));
+        assert!(auto_trim_due(true, Some(MINIMIZED_TRIM_DELAY), false, None));
+        assert!(!auto_trim_due(false, Some(MINIMIZED_TRIM_DELAY), false, None));
+        assert!(!auto_trim_due(true, Some(MINIMIZED_TRIM_DELAY), false, Some(Duration::ZERO)));
+        assert!(auto_trim_due(false, None, true, None));
+        assert!(!auto_trim_due(true, None, true, Some(Duration::from_secs(119))));
+    }
+}
+
 pub fn tick(player_controller: &PlayerController) {
     thread_local! {
         static RUNTIME: RefCell<GovernorRuntime> = RefCell::new(GovernorRuntime::default());
@@ -300,62 +322,33 @@ pub fn tick(player_controller: &PlayerController) {
     let pm_before_mb = pm_before / (1024 * 1024);
     let ws_before_mb = ws_before / (1024 * 1024);
 
-    // Working-set management:
-    // 1. Battle exit / map switch (natural cold-page boundary, cooldown 90s, WS >= 1200MB)
-    // 2. Long-session idle fallback (20m, WS >= 1400MB, out of battle)
-    // 3. Minimized >= 60s (cooldown 5m)
-    // 4. Genuine OS-wide memory pressure
-    let mut trimmed_ws = false;
+    // EmptyWorkingSet can remove hot pages too. Never trigger it merely
+    // because a map changed, a battle ended or the game has been open a while.
+    #[cfg(not(windows))]
+    let trimmed_ws = false;
     #[cfg(windows)]
-    {
-        let smart_on = SMART_WS_TRIM_ENABLED.load(Ordering::Relaxed);
-        let in_battle = ruffle_core::aola_telemetry::is_in_battle();
-        // Only consume the transition hint once out of battle so entering the next battle
-        // quickly never swallows a pending battle-exit / scene-switch trim!
-        let had_transition = if smart_on && !in_battle {
-            ruffle_core::aola_telemetry::take_transition_trim_hint()
-        } else {
-            false
-        };
-        let should_trim = RUNTIME.with_borrow_mut(|rt| {
-            let min_ready = rt
-                .minimized_since
-                .is_some_and(|since| now.duration_since(since) >= MINIMIZED_TRIM_DELAY)
-                && rt
-                    .last_ws_trim
-                    .is_none_or(|prev| now.duration_since(prev) >= MINIMIZED_TRIM_COOLDOWN);
-            let transition_ready = smart_on
-                && !in_battle
-                && had_transition
-                && ws_before_mb >= TRANSITION_TRIM_WS_MB
-                && rt
-                    .last_ws_trim
-                    .is_none_or(|prev| now.duration_since(prev) >= TRANSITION_TRIM_COOLDOWN);
-            let long_session_ready = smart_on
-                && !in_battle
-                && ws_before_mb >= LONG_SESSION_TRIM_WS_MB
-                && rt
-                    .last_ws_trim
-                    .is_some_and(|prev| now.duration_since(prev) >= LONG_SESSION_TRIM_INTERVAL);
-            let os_pressure_ready = (os_load >= OS_PRESSURE_TRIM_LOAD
-                || (os_avail_mb > 0 && os_avail_mb <= OS_PRESSURE_TRIM_AVAIL_MB))
-                && rt
-                    .last_ws_trim
-                    .is_none_or(|prev| now.duration_since(prev) >= OS_PRESSURE_TRIM_COOLDOWN);
-            if min_ready || transition_ready || long_session_ready || os_pressure_ready {
-                rt.last_ws_trim = Some(now);
-                true
-            } else {
-                false
-            }
-        });
-        if should_trim {
-            trimmed_ws = true;
-            let _ = std::thread::Builder::new()
-                .name("aola-ws-trim".to_string())
-                .spawn(win_mem::trim_cold_working_set);
+    let trimmed_ws = RUNTIME.with_borrow_mut(|rt| {
+        let pressure = os_load >= OS_PRESSURE_TRIM_LOAD
+            || (os_avail_mb > 0 && os_avail_mb <= OS_PRESSURE_TRIM_AVAIL_MB);
+        let minimized_for = rt.minimized_since.map(|t| now.saturating_duration_since(t));
+        let since_trim = rt.last_ws_trim.map(|t| now.saturating_duration_since(t));
+        if !auto_trim_due(is_smart_ws_trim_enabled(), minimized_for, pressure, since_trim) {
+            return false;
         }
-    }
+        let spawned = std::thread::Builder::new()
+            .name("aola-ws-trim".to_owned())
+            .spawn(move || {
+                // The player might have returned while this worker was queued.
+                if pressure || (WINDOW_MINIMIZED.load(Ordering::Relaxed) && is_smart_ws_trim_enabled()) {
+                    win_mem::trim_cold_working_set();
+                }
+            })
+            .is_ok();
+        if spawned {
+            rt.last_ws_trim = Some(now);
+        }
+        spawned
+    });
 
     let (state, due) = RUNTIME.with_borrow_mut(|rt| {
         rt.state = next_state_with_hysteresis(
@@ -407,6 +400,7 @@ pub fn tick(player_controller: &PlayerController) {
     let Some(mut player) = player_controller.get() else {
         return;
     };
+    let reclaim_start = Instant::now();
     let (
         evicted_meshes,
         evicted_bitmaps,
@@ -422,15 +416,12 @@ pub fn tick(player_controller: &PlayerController) {
     ) = player.run_memory_reclaim(aggressive);
     drop(player);
 
-    // Only purge allocator when actual resources or GC cycles were reclaimed (or in Emergency).
-    let had_yield = evicted_meshes > 0
-        || evicted_bitmaps > 0
-        || evicted_verified > 0
-        || gc_after > gc_before
-        || aggressive;
-    if had_yield {
+    // GC object counts are not cycle counts. Let normal allocator purging
+    // handle routine maintenance instead of forcing collection on the UI thread.
+    if aggressive || manual_reclaim {
         purge_allocator();
     }
+    let reclaim_us = reclaim_start.elapsed().as_micros() as u64;
 
     #[cfg(windows)]
     let mem_after = win_mem::process_memory_info();
@@ -456,6 +447,7 @@ pub fn tick(player_controller: &PlayerController) {
     tracing::info!(
         target: "aola_mem_summary",
         kind = "memory_governor",
+        reclaim_us,
         state = ruffle_core::aola_telemetry::governor_state_label(state as u64),
         aggressive,
         trimmed_ws,

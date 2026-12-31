@@ -15,6 +15,7 @@ mod recording;
 #[cfg(windows)]
 mod run_retention;
 mod perf;
+mod present_stats;
 mod cli;
 mod aola_window;
 mod aola_bgm;
