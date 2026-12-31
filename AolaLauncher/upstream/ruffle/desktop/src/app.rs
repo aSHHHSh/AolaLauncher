@@ -825,7 +825,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut window_attributes = WindowAttributes::default()
                 .with_visible(false)
-                .with_title("Ruffle")
+                .with_title(crate::default_window_title())
                 .with_window_icon(Some(icon))
                 .with_min_inner_size(min_window_size);
 
@@ -1099,7 +1099,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
 
             (Some(main_window), RuffleEvent::CloseFile) => {
-                main_window.gui.window().set_title("星启"); // Reset title since file has been closed.
+                main_window.gui.window().set_title(crate::default_window_title());
                 main_window.gui.close_movie(&mut main_window.player);
             }
 

@@ -14,5 +14,7 @@ $out = New-Item -Force -ItemType Directory $OutputDirectory
 $core = "$dir\lib\net462\Microsoft.Web.WebView2.Core.dll"
 $forms = "$dir\lib\net462\Microsoft.Web.WebView2.WinForms.dll"
 Copy-Item -LiteralPath $core,$forms,"$dir/runtimes/win-x64/native/WebView2Loader.dll" -Destination $out
-& "$env:SystemRoot/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:winexe /platform:x64 "/out:$out\aola-login.exe" "/r:$core" "/r:$forms" /r:System.Web.Extensions.dll "$PSScriptRoot\LoginWindow.cs"
+& "$env:SystemRoot/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:winexe /platform:x64 /codepage:65001 `
+    "/win32icon:$root\assets\aola.ico" "/resource:$root\assets\aola-title.txt,aola-title.txt" `
+    "/out:$out\aola-login.exe" "/r:$core" "/r:$forms" /r:System.Web.Extensions.dll "$PSScriptRoot\LoginWindow.cs"
 if ($LASTEXITCODE) { throw '登录窗口编译失败' }

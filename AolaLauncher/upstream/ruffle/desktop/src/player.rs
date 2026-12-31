@@ -110,16 +110,15 @@ impl From<&GlobalPreferences> for LaunchOptions {
     }
 }
 
-fn window_title(content_name: &str, custom_title: Option<&str>) -> String {
-    if custom_title.is_none()
-        && (content_name.starts_with("start~") || content_name.contains("aola.100bt.com"))
-    {
-        return "星启".to_string();
+fn window_title(content_name: &str, custom_title: Option<&str>, launcher: bool) -> String {
+    if let Some(title) = custom_title.filter(|name| !name.trim().is_empty()) {
+        return format!("Ruffle - {title}");
     }
-    let name = custom_title
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(content_name);
-    format!("Ruffle - {name}")
+    // Login redirects and local previews can use different movie names.
+    if launcher || content_name.starts_with("start~") || content_name.contains("aola.100bt.com") {
+        return crate::launcher_title().to_owned();
+    }
+    format!("Ruffle - {content_name}")
 }
 
 /// Represents a current Player and any associated state with that player,
@@ -364,7 +363,11 @@ impl ActivePlayer {
             .with_avm2_dse_enabled(opt.avm2_dse_enabled);
         let player = builder.build();
 
-        window.set_title(&window_title(&readable_name, opt.custom_title.as_deref()));
+        window.set_title(&window_title(
+            &readable_name,
+            opt.custom_title.as_deref(),
+            crate::aola_window::enabled(),
+        ));
 
         SWF_INFO.with(|i| *i.borrow_mut() = Some(readable_name));
 
@@ -605,23 +608,37 @@ mod tests {
     use super::window_title;
 
     #[test]
+    fn launcher_window_title() {
+        let title = crate::launcher_title();
+        assert!(!title.is_empty() && !title.contains(['\r', '\n']));
+        for name in ["start~2107300001.swf", "https://aola.100bt.com/play/game.swf"] {
+            assert_eq!(window_title(name, None, false), title);
+        }
+        assert_eq!(window_title("preview.swf", None, true), title);
+        assert_eq!(
+            window_title("preview.swf", Some("My bookmark"), true),
+            "Ruffle - My bookmark"
+        );
+    }
+
+    #[test]
     fn custom_window_title() {
         assert_eq!(
-            window_title("viewer.swf", Some("Operations Console")),
+            window_title("viewer.swf", Some("Operations Console"), false),
             "Ruffle - Operations Console"
         );
     }
 
     #[test]
     fn content_window_title() {
-        assert_eq!(window_title("viewer.swf", None), "Ruffle - viewer.swf");
+        assert_eq!(window_title("viewer.swf", None, false), "Ruffle - viewer.swf");
     }
 
     #[test]
     fn blank_custom_window_title() {
         for name in ["", " \t\n", "\u{2003}"] {
             assert_eq!(
-                window_title("viewer.swf", Some(name)),
+                window_title("viewer.swf", Some(name), false),
                 "Ruffle - viewer.swf"
             );
         }
@@ -631,7 +648,7 @@ mod tests {
     fn custom_window_title_preserves_name() {
         let name = "  Op\u{e9}rations \u{65e5}\u{672c}  ";
         assert_eq!(
-            window_title("viewer.swf", Some(name)),
+            window_title("viewer.swf", Some(name), false),
             format!("Ruffle - {name}")
         );
     }

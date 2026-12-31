@@ -94,6 +94,19 @@ fn truncate_to_line_boundary(text: String, max_len: usize) -> String {
     format!("{truncated}[...]")
 }
 
+// Shared by the launcher console, WebView login window and game player.
+fn launcher_title() -> &'static str {
+    include_str!("../../../../assets/aola-title.txt").trim()
+}
+
+fn default_window_title() -> &'static str {
+    if aola_window::enabled() {
+        launcher_title()
+    } else {
+        "Ruffle"
+    }
+}
+
 fn panic_hook(info: &PanicHookInfo) {
     CALLSTACK.with(|callstack| {
         if let Some(callstack) = &*callstack.borrow() {
@@ -105,7 +118,7 @@ fn panic_hook(info: &PanicHookInfo) {
 
     if rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
-        .set_title("星启")
+        .set_title(default_window_title())
         .set_description(format!(
             "Ruffle has encountered a fatal error, this is a bug.\n\n\
             {message}\n\n\

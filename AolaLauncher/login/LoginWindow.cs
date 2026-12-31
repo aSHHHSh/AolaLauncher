@@ -13,6 +13,7 @@ internal sealed class LoginWindow : Form
     private const string CallbackPath = "/play/play.html";
     private const string CallbackHost = "aola.100bt.com";
 
+    private readonly string launcherTitle;
     private readonly Label status = new Label { Dock = DockStyle.Fill, TextAlign = System.Drawing.ContentAlignment.MiddleCenter };
     private readonly System.Windows.Forms.Timer watchdog = new System.Windows.Forms.Timer();
     private WebView2 browser;
@@ -122,7 +123,11 @@ internal sealed class LoginWindow : Form
 
     private LoginWindow()
     {
-        Text = "奥拉星 · 正在打开官方登录";
+        using (var stream = typeof(LoginWindow).Assembly.GetManifestResourceStream("aola-title.txt"))
+        using (var reader = new StreamReader(stream))
+            launcherTitle = reader.ReadToEnd().Trim();
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        Text = launcherTitle;
         AutoScaleMode = System.Windows.Forms.AutoScaleMode.Dpi;
         Width = 1000;
         Height = 660;
@@ -214,8 +219,8 @@ internal sealed class LoginWindow : Form
             WebView2 view = browser;
             if (view == null || finished || status.Visible) return;
             Text = nav.IsSuccess && nav.HttpStatusCode < 400
-                ? "奥拉星 · " + view.Source.Host
-                : "奥拉星 · 登录页面加载失败 HTTP " + nav.HttpStatusCode + " " + nav.WebErrorStatus;
+                ? launcherTitle + " · " + view.Source.Host
+                : launcherTitle + " · 登录页面加载失败 HTTP " + nav.HttpStatusCode + " " + nav.WebErrorStatus;
             Uri committed = view.Source;
             TraceNavigation("navigation completed http=" + nav.HttpStatusCode + " status=" + nav.WebErrorStatus
                 + " bounds=" + view.Width + "x" + view.Height + " visible=" + view.Visible
@@ -248,7 +253,7 @@ internal sealed class LoginWindow : Form
         if (!isRetry)
         {
             DisposeBrowser();
-            Text = "奥拉星 · 正在独立环境重试";
+            Text = launcherTitle + " · 正在独立环境重试";
             Begin(folder + "-retry-" + Guid.NewGuid().ToString("N"), true);
             return;
         }
@@ -302,7 +307,7 @@ internal sealed class LoginWindow : Form
     private async System.Threading.Tasks.Task CompleteCallback(Uri uri)
     {
         finished = true;
-        Text = "奥拉星 · Flash 登录回跳";
+        Text = launcherTitle + " · Flash 登录回跳";
         try
         {
             var cookies = await browser.CoreWebView2.CookieManager.GetCookiesAsync(uri.AbsoluteUri);
@@ -334,7 +339,7 @@ internal sealed class LoginWindow : Form
         try
         {
             if (browser != null) browser.Visible = false;
-            Text = "奥拉星 · 登录窗口异常";
+            Text = launcherTitle + " · 登录窗口异常";
             status.Text = message;
             status.Visible = true;
             status.BringToFront();

@@ -7,6 +7,27 @@ use std::{env, error::Error, fs, path::PathBuf, process::{Command, ExitCode, Std
 
 const LOGIN_PAGE: &str = "https://account.100bt.com/game/auth/login.html?gameName=aola&redirect=https%3A%2F%2Faola.100bt.com%2Fplay%2Fplay.html%3FwebLogin_src%3D%26webLogin_site%3D&action=login&platform=100bt&showReturn=false";
 
+#[cfg(windows)]
+fn name_launcher_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
+        fn SetConsoleTitleW(title: *const u16) -> i32;
+    }
+    // Leave a parent shell's title intact when invoked from a terminal.
+    let mut pid = 0;
+    // SAFETY: pid is writable for one DWORD. Only consume it on a single match.
+    if unsafe { GetConsoleProcessList(&mut pid, 1) } == 1 && pid == std::process::id() {
+        let title: Vec<u16> = include_str!("../assets/aola-title.txt")
+            .trim()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: the vector stays live for the call and ends in a NUL.
+        unsafe { SetConsoleTitleW(title.as_ptr()) };
+    }
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let bin = env::current_exe()?.parent().ok_or("找不到程序目录")?.join("ruffle_desktop.exe");
@@ -34,6 +55,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         [] => {
+            #[cfg(windows)]
+            name_launcher_console();
             let runs = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("缺少本地数据目录")?).join("AolaLauncherDev/Runs");
             fs::create_dir_all(&runs)?;
             let run = runs.join(format!("{}-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),std::process::id()));

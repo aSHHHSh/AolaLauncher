@@ -16,6 +16,7 @@ sealed class Workshop : Form {
     bool busy;
     Workshop(uint id) {
         target=id;
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Text="星启 · 改模工坊" + (id==0 ? "  |  仅制作" : "  |  目标亚比 #"+id);
         BackColor=Color.FromArgb(11,16,24);
         StartPosition=FormStartPosition.CenterScreen;
