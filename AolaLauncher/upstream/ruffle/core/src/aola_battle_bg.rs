@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 struct DecodedFrame {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    // Only touched on a texture miss. Uploaded animation frames retain timing
+    // and geometry but no longer need a second copy of their pixels on the CPU.
+    rgba: Mutex<Option<Vec<u8>>>,
     delay: Duration,
 }
 
@@ -54,6 +56,41 @@ struct GpuBgCache {
     generation: u64,
     handles: Vec<Option<BitmapHandle>>,
     last_frame_idx: usize,
+}
+
+impl GpuBgCache {
+    fn resolve(
+        &mut self,
+        generation: u64,
+        frames: &[DecodedFrame],
+        index: usize,
+        upload: impl FnOnce(&[u8]) -> Option<BitmapHandle>,
+    ) -> Option<(BitmapHandle, bool)> {
+        if self.generation != generation {
+            self.generation = generation;
+            self.handles = vec![None; frames.len()];
+            self.last_frame_idx = usize::MAX;
+        }
+        let slot = self.handles.get_mut(index)?;
+        let handle = if let Some(existing) = slot {
+            existing.clone()
+        } else {
+            let mut pixels = frames[index].rgba.lock().ok()?;
+            // Borrow until registration returns. On failure both the full pixel
+            // buffer and the previous frame index remain available for retry.
+            let handle = upload(pixels.as_deref()?)?;
+            *slot = Some(handle.clone());
+            // The render thread keeps every handle until configure() changes
+            // the generation. Keep the single static image as a fallback.
+            if frames.len() > 1 {
+                *pixels = None;
+            }
+            handle
+        };
+        let advanced = frames.len() > 1 && self.last_frame_idx != index;
+        self.last_frame_idx = index;
+        Some((handle, advanced))
+    }
 }
 
 thread_local! {
@@ -271,7 +308,7 @@ fn decode_background_frames(path: &Path, generation: u64) -> Result<Vec<DecodedF
                 out.push(DecodedFrame {
                     width: w,
                     height: h,
-                    rgba,
+                    rgba: Mutex::new(Some(rgba)),
                     delay: Duration::from_millis(40),
                 });
             }
@@ -295,7 +332,7 @@ fn decode_background_frames(path: &Path, generation: u64) -> Result<Vec<DecodedF
     Ok(vec![DecodedFrame {
         width: w,
         height: h,
-        rgba,
+        rgba: Mutex::new(Some(rgba)),
         delay: Duration::from_secs(1),
     }])
 }
@@ -376,7 +413,7 @@ fn decode_gif_via_windows(path: &Path, generation: u64) -> Result<Vec<DecodedFra
             frames.push(DecodedFrame {
                 width: w,
                 height: h,
-                rgba,
+                rgba: Mutex::new(Some(rgba)),
                 delay: Duration::from_millis(ms.clamp(20, 2000)),
             });
         }
@@ -401,7 +438,7 @@ mod tests {
         DecodedFrame {
             width: 1,
             height: 1,
-            rgba: vec![value; 4],
+            rgba: Mutex::new(Some(vec![value; 4])),
             delay: Duration::from_millis(40),
         }
     }
@@ -458,7 +495,7 @@ mod tests {
         assert!(st.loading);
         st.finish_decode(st.generation, Ok(vec![frame(2)]));
         st.finish_decode(old, Ok(vec![frame(1)]));
-        assert_eq!(st.frames[0].rgba, [2; 4]);
+        assert_eq!(st.frames[0].rgba.lock().unwrap().as_deref().unwrap(), [2; 4]);
     }
 
     #[test]
@@ -476,6 +513,105 @@ mod tests {
         assert_eq!((w, h), (1, 1));
         assert_eq!(pixels.as_ptr(), original);
         assert_eq!(pixels, [1, 2, 3, 4]);
+    }
+
+    fn empty_cache() -> GpuBgCache {
+        GpuBgCache {
+            generation: 0,
+            handles: Vec::new(),
+            last_frame_idx: usize::MAX,
+        }
+    }
+
+    #[test]
+    fn animation_retires_only_uploaded_pixels_and_reuses_handles_across_loops() {
+        const BYTES: usize = 320 * 180 * 4;
+        let frames: Vec<_> = (0..180u8)
+            .map(|i| DecodedFrame {
+                width: 320,
+                height: 180,
+                rgba: Mutex::new(Some(vec![i; BYTES])),
+                delay: Duration::from_millis(40),
+            })
+            .collect();
+        let remaining = || -> usize {
+            frames
+                .iter()
+                .map(|f| f.rgba.lock().unwrap().as_ref().map_or(0, Vec::len))
+                .sum()
+        };
+        let mut cache = empty_cache();
+        let mut uploads = 0;
+        let initial = remaining();
+        assert_eq!(initial, 41_472_000);
+        for cycle in 0..3 {
+            for i in 0..frames.len() {
+                let (_, advanced) = cache
+                    .resolve(1, &frames, i, |rgba| {
+                        assert_eq!(rgba.len(), BYTES);
+                        assert_eq!(rgba[0], i as u8);
+                        uploads += 1;
+                        Some(BitmapHandle(Arc::new(TestTexture)))
+                    })
+                    .unwrap();
+                assert!(advanced);
+                if cycle == 0 && i == 89 {
+                    assert_eq!(remaining(), initial / 2);
+                }
+            }
+            assert_eq!(remaining(), 0);
+            assert_eq!(uploads, frames.len());
+        }
+        println!("animation CPU RGBA bytes {initial} -> 0, uploads {uploads} over 3 loops");
+    }
+
+    #[test]
+    fn failed_upload_keeps_the_same_pixels_for_retry_and_does_not_advance() {
+        let frames = [frame(11), frame(22)];
+        let mut cache = empty_cache();
+        let original = frames[1].rgba.lock().unwrap().as_ref().unwrap().as_ptr();
+        let first = cache.resolve(1, &frames, 1, |rgba| {
+            assert_eq!(rgba.as_ptr(), original);
+            None
+        });
+        assert!(first.is_none());
+        assert_eq!(cache.last_frame_idx, usize::MAX);
+        assert!(cache.handles[1].is_none());
+        let (handle, advanced) = cache
+            .resolve(1, &frames, 1, |rgba| {
+                assert_eq!(rgba.as_ptr(), original);
+                assert_eq!(rgba, [22; 4]);
+                Some(BitmapHandle(Arc::new(TestTexture)))
+            })
+            .unwrap();
+        assert!(advanced);
+        assert!(frames[1].rgba.lock().unwrap().is_none());
+        assert!(frames[0].rgba.lock().unwrap().is_some());
+        let (again, advanced) = cache.resolve(1, &frames, 1, |_| unreachable!()).unwrap();
+        assert!(Arc::ptr_eq(&handle.0, &again.0));
+        assert!(!advanced);
+    }
+
+    #[test]
+    fn static_image_keeps_its_pixels_and_a_new_generation_replaces_the_handle() {
+        let mut cache = empty_cache();
+        let frames = [frame(17)];
+        let (old, advanced) = cache
+            .resolve(1, &frames, 0, |rgba| {
+                assert_eq!(rgba, [17; 4]);
+                Some(BitmapHandle(Arc::new(TestTexture)))
+            })
+            .unwrap();
+        assert!(!advanced);
+        assert!(frames[0].rgba.lock().unwrap().is_some());
+        let (next, advanced) = cache
+            .resolve(2, &[frame(33)], 0, |rgba| {
+                assert_eq!(rgba, [33; 4]);
+                Some(BitmapHandle(Arc::new(TestTexture)))
+            })
+            .unwrap();
+        assert!(!advanced);
+        assert!(!Arc::ptr_eq(&old.0, &next.0));
     }
 }
 
@@ -529,34 +665,12 @@ pub fn render_if_active<'gc>(
     };
 
     let frame = &frames[frame_idx];
-    let (handle, advanced) = GPU_CACHE.with_borrow_mut(|cache| {
-        if cache.generation != generation {
-            cache.generation = generation;
-            cache.handles = vec![None; frames.len()];
-            cache.last_frame_idx = usize::MAX;
-        }
-        let advanced = frames.len() > 1 && cache.last_frame_idx != frame_idx;
-        cache.last_frame_idx = frame_idx;
-        if let Some(Some(existing)) = cache.handles.get(frame_idx) {
-            return (Some(existing.clone()), advanced);
-        }
-        let bmp = Bitmap::new(
-            frame.width,
-            frame.height,
-            BitmapFormat::Rgba,
-            frame.rgba.clone(),
-        );
-        if let Ok(h) = context.renderer.register_bitmap(bmp) {
-            if let Some(slot) = cache.handles.get_mut(frame_idx) {
-                *slot = Some(h.clone());
-            }
-            (Some(h), advanced)
-        } else {
-            (None, advanced)
-        }
-    });
-
-    let Some(handle) = handle else {
+    let Some((handle, advanced)) = GPU_CACHE.with_borrow_mut(|cache| {
+        cache.resolve(generation, &frames, frame_idx, |rgba| {
+            let bmp = Bitmap::new(frame.width, frame.height, BitmapFormat::Rgba, rgba);
+            context.renderer.register_bitmap(bmp).ok()
+        })
+    }) else {
         return false;
     };
     if advanced {

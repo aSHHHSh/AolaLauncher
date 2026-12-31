@@ -14,7 +14,7 @@ use ruffle_core::events::{ImeEvent, ImeNotification, PlayerNotification};
 use ruffle_core::swf::HeaderExt;
 use ruffle_frontend_utils::content::ContentDescriptor;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use winit::event::{ElementState, Ime, KeyEvent, Modifiers, StartCause, WindowEvent};
@@ -54,6 +54,36 @@ struct MainWindow {
     redraw_pending: bool,
     movie_render_due: bool,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
+}
+
+// Anchor to frame start so rendering and waiting for VSync consume the same budget.
+// Keep phase through small wake-up jitter. After a missed slot (or an early UI
+// repaint), restart at the actual start instead of queuing catch-up frames.
+fn next_render_deadline(due: Instant, started: Instant, fps: u16) -> Instant {
+    let period = Duration::from_secs_f64(1.0 / f64::from(fps));
+    if started < due || started - due > period / 2 {
+        started + period
+    } else {
+        due + period
+    }
+}
+
+// An outstanding redraw will arrive as a window event. Only an unsent future
+// redraw needs a timer, and it must never postpone an earlier logic tick.
+fn plan_redraw(
+    now: Instant,
+    logic: Option<Instant>,
+    due: Instant,
+    fps: u16,
+    ready: bool,
+) -> (bool, Option<Instant>) {
+    if !ready {
+        (false, logic)
+    } else if fps == 0 || now >= due {
+        (true, logic)
+    } else {
+        (false, Some(logic.map_or(due, |tick| tick.min(due))))
+    }
 }
 
 impl MainWindow {
@@ -106,15 +136,19 @@ impl MainWindow {
                     false,
                 );
                 let mut player_guard = self.player.get();
+                let started = Instant::now();
                 // Atomically advance logic up to the exact present instant before sampling
                 // interpolation alpha so extra_ms can NEVER overshoot across a logic boundary.
                 if matches!(self.loaded, LoadingState::Loaded)
                     && let Some(player) = player_guard.as_deref_mut()
                 {
-                    self.next_frame_time = Some(Self::advance_player(player, &mut self.time, Instant::now()));
+                    self.next_frame_time = Some(Self::advance_player(player, &mut self.time, started));
                 }
+                // Background UI repaints must not bypass the movie's frame cap.
+                // Foreground input can still present a dirty frame immediately.
                 let should_render_movie = std::mem::take(&mut self.movie_render_due)
-                    || player_guard.as_ref().is_some_and(|p| p.needs_render());
+                    || ((self.focused || effective_fps == 0 || started >= self.next_render_time)
+                        && player_guard.as_ref().is_some_and(|p| p.needs_render()));
                 if should_render_movie && let Some(player) = player_guard.as_deref_mut() {
                     ruffle_core::aola_motion_interp::set_render_virtual_time_ms(
                         player.virtual_time_ms(),
@@ -134,10 +168,8 @@ impl MainWindow {
                 }
                 self.gui.render(player_guard);
                 if effective_fps > 0 && should_render_movie {
-                    let render_interval =
-                        std::time::Duration::from_secs_f64(1.0 / f64::from(effective_fps));
-                    let done = Instant::now();
-                    self.next_render_time = (self.next_render_time + render_interval).max(done);
+                    self.next_render_time =
+                        next_render_deadline(self.next_render_time, started, effective_fps);
                 }
             }
 
@@ -575,10 +607,12 @@ impl MainWindow {
         // Core loop: strictly decoupled logic scheduler (native SWF FPS * speed)
         // and display render scheduler (user display FPS + engine-level motion interpolation).
         let now = Instant::now();
-        let next_logic_time = if matches!(self.loaded, LoadingState::Loaded) {
-            self.player.get().map(|mut player| Self::advance_player(&mut player, &mut self.time, now))
+        let (next_logic_time, dirty, playing) = if let Some(mut player) = self.player.get() {
+            let next = matches!(self.loaded, LoadingState::Loaded)
+                .then(|| Self::advance_player(&mut player, &mut self.time, now));
+            (next, player.needs_render(), player.is_playing())
         } else {
-            None
+            (None, false, false)
         };
 
         let effective_fps = crate::aola_window::resolve_effective_render_fps(
@@ -587,33 +621,18 @@ impl MainWindow {
             self.minimized || self.occluded,
         );
 
-        let mut next_wakeup = next_logic_time;
-        if effective_fps == 0 {
-            let needs_logic_render = self.player.get().is_some_and(|p| p.needs_render());
-            if needs_logic_render && !self.minimized && !self.occluded && !self.redraw_pending {
-                self.movie_render_due = true;
-                self.redraw_pending = true;
-                self.gui.window().request_redraw();
-            }
-        } else {
-            let render_interval = std::time::Duration::from_secs_f64(1.0 / f64::from(effective_fps));
-            let due_for_render = now >= self.next_render_time;
-            let has_interp_work = ruffle_core::aola_motion_interp::has_active_motion_or_spine();
-            let needs_logic_render = self.player.get().is_some_and(|p| p.needs_render());
-            let pending_render = needs_logic_render || has_interp_work;
-            if !self.redraw_pending && due_for_render && pending_render && !self.minimized && !self.occluded {
-                self.movie_render_due = true;
-                self.redraw_pending = true;
-                self.gui.window().request_redraw();
-            } else if !self.redraw_pending && due_for_render && !pending_render {
-                self.next_render_time = now + render_interval;
-            }
-            if pending_render && !self.redraw_pending {
-                next_wakeup = Some(match next_wakeup {
-                    Some(t) => t.min(self.next_render_time),
-                    None => self.next_render_time,
-                });
-            }
+        let ready = !self.minimized && !self.occluded && !self.redraw_pending
+            && (dirty || (playing && effective_fps > 0
+                && ruffle_core::aola_motion_interp::has_active_motion_or_spine()));
+        // Logic can consume most of a frame. Recheck the clock after ticking,
+        // and leave expired slots alone while idle so the next input can draw.
+        let (request, next_wakeup) = plan_redraw(
+            Instant::now(), next_logic_time, self.next_render_time, effective_fps, ready,
+        );
+        if request {
+            self.movie_render_due = true;
+            self.redraw_pending = true;
+            self.gui.window().request_redraw();
         }
         self.next_frame_time = next_wakeup;
     }
@@ -642,7 +661,9 @@ impl MainWindow {
         // Handling an event may have made the movie need rendering (on demand).
         // When decoupled high-FPS rendering is active, let the steady display cadence
         // present it (avoids off-cadence renders with stale interpolation alpha).
-        if crate::aola_window::target_fps() == 0 {
+        if !self.minimized && !self.occluded && crate::aola_window::target_fps() == 0
+            && (self.focused || crate::aola_window::bg_fps_cap() == 0)
+        {
             ruffle_core::aola_motion_interp::set_render_alpha(1.0);
             self.render_movie_if_needed();
         }
@@ -1211,9 +1232,10 @@ crate::aola_memory_governor::tick(&main_window.player);
             // only place where we're setting control flow, and events cancel wait.
             // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
             // timestamp in the past! Take that into consideration when changing this code.
-            if let Some(next_frame_time) = main_window.next_frame_time {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_time));
-            }
+            // Do not retain a stale WaitUntil after the player closes.
+            event_loop.set_control_flow(
+                main_window.next_frame_time.map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+            );
         }
     }
 
@@ -1238,4 +1260,49 @@ enum LoadingState {
     Loading,
     WaitingForResize,
     Loaded,
+}
+
+#[cfg(test)]
+mod render_pacing_tests {
+    use super::{Duration, Instant, next_render_deadline, plan_redraw};
+
+    #[test]
+    fn jitter_stays_on_phase_and_stalls_do_not_trigger_catch_up() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut due = t;
+        // 50 Hz: a 20 ms period. A stall moves the origin once. A subsequent
+        // early input repaint must not push the deadline two periods away.
+        for (started, expected) in [(0, 20), (21, 40), (43, 60), (79, 99), (214, 234), (220, 240)] {
+            due = next_render_deadline(due, ms(started), 50);
+            assert_eq!(due, ms(expected));
+        }
+    }
+
+    #[test]
+    fn render_cost_is_inside_the_period_and_logic_keeps_priority() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let due = next_render_deadline(t, t, 50);
+        // 14 ms spent rendering leaves 6 ms until the next slot.
+        assert_eq!(plan_redraw(ms(14), None, due, 50, true), (false, Some(ms(20))));
+        let tick = Some(ms(16));
+        assert_eq!(plan_redraw(ms(14), tick, due, 50, true), (false, tick));
+        // Logic ran past the deadline: request once now, without another timer.
+        assert_eq!(plan_redraw(ms(24), None, due, 50, true), (true, None));
+        assert_eq!(plan_redraw(ms(24), None, due, 50, false), (false, None));
+    }
+
+    #[test]
+    fn idle_wakes_do_not_delay_input_and_native_mode_never_waits_on_display() {
+        let t = Instant::now();
+        let tick = Some(t + Duration::from_millis(40));
+        for fps in [10, 15, 30, 60, 90, 120, 144, 240] {
+            let due = next_render_deadline(t, t, fps);
+            assert_eq!(plan_redraw(t, tick, due, 0, true), (true, tick));
+            assert_eq!(plan_redraw(t, tick, due, fps, false), (false, tick));
+            assert_eq!(plan_redraw(due, None, due, fps, false), (false, None));
+            assert_eq!(plan_redraw(due, None, due, fps, true), (true, None));
+        }
+    }
 }

@@ -2,9 +2,9 @@ use super::dialogs::export_bundle_dialog::ExportBundleDialogConfiguration;
 use super::{DialogDescriptor, FilePicker};
 use crate::backends::DesktopUiBackend;
 use crate::custom_event::RuffleEvent;
-use crate::gui::movie::{MovieView, MovieViewRenderer};
+use crate::gui::movie::{MovieView, MovieViewRenderer, movie_top_px};
 use crate::gui::theme::ThemeController;
-use crate::gui::{MENU_HEIGHT, RuffleGui};
+use crate::gui::RuffleGui;
 use crate::player::{LaunchOptions, PlayerController};
 use crate::preferences::GlobalPreferences;
 use anyhow::anyhow;
@@ -29,6 +29,88 @@ use winit::event::WindowEvent;
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{ImePurpose as WinitImePurpose, Theme, Window};
+
+// The display and texture both have integer dimensions. At 75%, 150% or
+// the texture-size limit, their X and Y ratios can differ after rounding.
+struct MovieViewport {
+    top: u32,
+    width: u32,
+    height: u32,
+    texture_width: u32,
+    texture_height: u32,
+    render_scale: f64,
+}
+
+impl MovieViewport {
+    fn new(
+        width: u32,
+        window_height: u32,
+        top: u32,
+        choose_scale: impl FnOnce(u32, u32) -> f64,
+    ) -> Self {
+        let height = window_height.saturating_sub(top);
+        let render_scale = choose_scale(width, height);
+        let scaled = |px| (f64::from(px) * render_scale).round().max(1.0) as u32;
+        Self {
+            top,
+            width: width.max(1),
+            height: height.max(1),
+            texture_width: scaled(width),
+            texture_height: scaled(height),
+            render_scale,
+        }
+    }
+
+    fn to_movie(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            x * f64::from(self.texture_width) / f64::from(self.width),
+            (y - f64::from(self.top)) * f64::from(self.texture_height) / f64::from(self.height),
+        )
+    }
+
+    fn to_window(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            x * f64::from(self.width) / f64::from(self.texture_width),
+            y * f64::from(self.height) / f64::from(self.texture_height) + f64::from(self.top),
+        )
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::{MovieViewport, movie_top_px};
+
+    #[test]
+    fn odd_sizes_use_the_rounded_texture_edges() {
+        let top = movie_top_px(true, 115.0 / 96.0);
+        let view = MovieViewport::new(961, 592, top, |_, _| 1.5);
+        assert_eq!(view.render_scale, 1.5);
+        assert_eq!((view.texture_width, view.texture_height), (1442, 845));
+        assert_eq!(view.to_movie(0.0, 29.0), (0.0, 0.0));
+        assert_eq!(view.to_movie(961.0, 592.0), (1442.0, 845.0));
+        assert_eq!(view.to_window(1442.0, 845.0), (961.0, 592.0));
+        assert!(view.to_movie(0.0, 28.0).1 < 0.0);
+    }
+
+    #[test]
+    fn pointer_and_ime_round_trip_at_fractional_scales() {
+        for (w, h, scale) in [(961, 563, 0.75), (961, 563, 1.5), (5120, 2881, 4096.0 / 5120.0)] {
+            let view = MovieViewport::new(w, h, 0, |_, _| scale);
+            let (x, y) = view.to_movie(931.25, 497.125);
+            let (x, y) = view.to_window(x, y);
+            assert!((x - 931.25).abs() < 1e-9);
+            assert!((y - 497.125).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn collapsed_window_keeps_coordinates_finite() {
+        let view = MovieViewport::new(0, 10, 30, |_, _| 2.0);
+        assert_eq!((view.texture_width, view.texture_height), (1, 1));
+        assert_eq!(view.to_movie(0.0, 30.0), (0.0, 0.0));
+        assert_eq!(view.to_window(0.0, 0.0), (0.0, 30.0));
+    }
+}
 
 /// Integration layer connecting wgpu+winit to egui.
 pub struct GuiController {
@@ -344,34 +426,32 @@ impl GuiController {
         self.gui.reload_current_movie();
     }
 
-    pub fn height_offset(&self) -> f64 {
-        if self.window.fullscreen().is_some() || self.no_gui {
-            0.0
-        } else {
-            MENU_HEIGHT as f64 * self.window.scale_factor()
-        }
+    fn movie_viewport(&self, size: PhysicalSize<u32>) -> MovieViewport {
+        let has_menu = self.window.fullscreen().is_none() && !self.no_gui;
+        MovieViewport::new(
+            size.width,
+            size.height,
+            movie_top_px(has_menu, self.window.scale_factor()),
+            crate::aola_window::render_scale,
+        )
     }
 
     pub fn render_dimensions(&self, size: PhysicalSize<u32>) -> ruffle_render::backend::ViewportDimensions {
-        let height = size.height.saturating_sub(self.height_offset() as u32);
-        let factor = crate::aola_window::render_scale(size.width, height);
+        let view = self.movie_viewport(size);
         ruffle_render::backend::ViewportDimensions {
-            width: (f64::from(size.width) * factor).round().max(1.0) as u32,
-            height: (f64::from(height) * factor).round().max(1.0) as u32,
-            scale_factor: self.window.scale_factor() * factor,
+            width: view.texture_width,
+            height: view.texture_height,
+            scale_factor: self.window.scale_factor() * view.render_scale,
         }
     }
 
     pub fn window_to_movie_position(&self, position: PhysicalPosition<f64>) -> (f64, f64) {
-        let x = position.x;
-        let y = position.y - self.height_offset();
-        let factor = crate::aola_window::render_scale(self.size.width, self.size.height.saturating_sub(self.height_offset() as u32));
-        (x * factor, y * factor)
+        self.movie_viewport(self.size).to_movie(position.x, position.y)
     }
 
     pub fn movie_to_window_position(&self, x: f64, y: f64) -> PhysicalPosition<f64> {
-        let factor = crate::aola_window::render_scale(self.size.width, self.size.height.saturating_sub(self.height_offset() as u32));
-        PhysicalPosition::new(x / factor, y / factor + self.height_offset())
+        let (x, y) = self.movie_viewport(self.size).to_window(x, y);
+        PhysicalPosition::new(x, y)
     }
 
     pub fn set_vsync(&mut self, enabled: bool) {
@@ -494,11 +574,7 @@ impl GuiController {
                 ui,
                 show_menu,
                 player.as_deref_mut(),
-                if show_menu {
-                    MENU_HEIGHT as f64 * self.window.scale_factor()
-                } else {
-                    0.0
-                },
+                f64::from(movie_top_px(show_menu, self.window.scale_factor())),
             );
             crate::aola_window::show_perf_overlay(self.egui_winit.egui_ctx(), &self.window);
         });

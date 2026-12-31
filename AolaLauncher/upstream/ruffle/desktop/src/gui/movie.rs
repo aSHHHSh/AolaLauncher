@@ -13,13 +13,19 @@ pub struct MovieViewRenderer {
     vertices: wgpu::Buffer,
 }
 
-fn get_vertices(has_menu: bool, height: u32, scale_factor: f64) -> [[f32; 4]; 6] {
-    let top = if has_menu {
-        let menu_height = MENU_HEIGHT as f64 * scale_factor;
-        1.0 - ((menu_height / height as f64) * 2.0) as f32
+// A fractional top edge makes a native-resolution blit interpolate adjacent
+// rows. Share this physical pixel boundary with the viewport and pointer map.
+pub(super) fn movie_top_px(has_menu: bool, scale_factor: f64) -> u32 {
+    if has_menu {
+        (f64::from(MENU_HEIGHT) * scale_factor).round() as u32
     } else {
-        1.0
-    };
+        0
+    }
+}
+
+fn get_vertices(has_menu: bool, height: u32, scale_factor: f64) -> [[f32; 4]; 6] {
+    let menu_height = f64::from(movie_top_px(has_menu, scale_factor));
+    let top = (1.0 - 2.0 * menu_height / f64::from(height.max(1))) as f32;
     // x y u v
     [
         [-1.0, top, 0.0, 0.0],  // tl
@@ -29,6 +35,27 @@ fn get_vertices(has_menu: bool, height: u32, scale_factor: f64) -> [[f32; 4]; 6]
         [-1.0, -1.0, 0.0, 1.0], // bl
         [-1.0, top, 0.0, 0.0],  // tl
     ]
+}
+
+#[cfg(test)]
+mod blit_tests {
+    use super::get_vertices;
+
+    #[test]
+    fn blit_starts_on_physical_pixel_boundaries() {
+        for (menu, dpi, expected) in [
+            (true, 115.0 / 96.0, 29.0),
+            (true, 1.25, 30.0),
+            (true, 1.5, 36.0),
+            (false, 1.25, 0.0),
+        ] {
+            let vertices = get_vertices(menu, 593, dpi);
+            for index in [0, 1, 5] {
+                let top = (1.0 - f64::from(vertices[index][1])) * 593.0 / 2.0;
+                assert!((top - expected).abs() < 0.001);
+            }
+        }
+    }
 }
 
 impl MovieViewRenderer {
