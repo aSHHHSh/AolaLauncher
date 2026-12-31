@@ -669,32 +669,9 @@ pub fn select_data() {
 }
 
 pub fn load_replay(path: &std::path::Path) {
-    let result = (|| -> Result<Vec<Value>, String> {
-        let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
-        if bytes.len() > 16 * 1024 * 1024 {
-            return Err("记录超过 16 MB".into());
-        }
-        let mut verified = Vec::new();
-        if crate::recording::replay(std::io::Cursor::new(&bytes), None, &mut verified).is_ok() {
-            return serde_json::Deserializer::from_slice(&verified)
-                .into_iter::<Value>()
-                .map(|event| {
-                    event
-                        .map(|value| value["units"].clone())
-                        .map_err(|err| err.to_string())
-                })
-                .collect();
-        }
-        // Backwards-compatible fallback for legacy single-snapshot JSON files.
-        let single: Value = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-        if let Some(arr) = single.as_array() {
-            Ok(vec![Value::Array(arr.clone())])
-        } else if let Some(units) = single.get("units").and_then(Value::as_array) {
-            Ok(vec![Value::Array(units.clone())])
-        } else {
-            Err("无法识别的回放文件格式".into())
-        }
-    })();
+    let result = std::fs::File::open(path)
+        .map_err(|err| err.to_string())
+        .and_then(crate::recording::load_frames);
     match result {
         Ok(frames) if !frames.is_empty() => {
             crate::aola_plugins::dispatch_battle_reset();

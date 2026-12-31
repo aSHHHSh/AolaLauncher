@@ -141,7 +141,8 @@ fn now_epoch_ms() -> u64 {
 impl AndroidMemoryGovernor {
     pub fn tick(&mut self, in_background: bool) -> GovernorAction {
         let now = Instant::now();
-        if self
+        // A background transition is a single opportunity before rendering stops.
+        if !in_background && self
             .last_check
             .is_some_and(|t| now.saturating_duration_since(t) < CHECK_INTERVAL)
         {
@@ -149,7 +150,21 @@ impl AndroidMemoryGovernor {
         }
         self.last_check = Some(now);
 
-        let rss_bytes = read_accurate_rss_bytes();
+        self.sample(
+            in_background,
+            now,
+            read_accurate_rss_bytes(),
+            ruffle_core::aola_telemetry::take_transition_trim_hint(),
+        )
+    }
+
+    fn sample(
+        &mut self,
+        in_background: bool,
+        now: Instant,
+        rss_bytes: u64,
+        transition: bool,
+    ) -> GovernorAction {
         let rss_mb = rss_bytes / (1024 * 1024);
         self.last_rss_mb = rss_mb;
         if rss_bytes > 0 {
@@ -197,7 +212,8 @@ impl AndroidMemoryGovernor {
             now_epoch_ms().saturating_sub(ruffle_core::aola_telemetry::last_scene_switch_ms());
 
         // Battle exit / map transition soft trim (never during active combat).
-        if ruffle_core::aola_telemetry::take_transition_trim_hint()
+        if transition
+            && self.state != GovernorState::Emergency
             && !in_battle
             && rss_mb >= 420
             && self
@@ -233,26 +249,67 @@ impl AndroidMemoryGovernor {
             return GovernorAction::None;
         }
 
-        self.last_reclaim = Some(now);
-        match self.state {
+        let action = match self.state {
             GovernorState::Emergency => GovernorAction::AggressiveEvict,
             GovernorState::Pressure => GovernorAction::SoftEvict,
             GovernorState::Normal | GovernorState::LowYieldBackoff => {
-                if in_background || rss_mb >= 520 {
-                    GovernorAction::SoftEvict
-                } else {
-                    GovernorAction::None
+                if !in_background && rss_mb < 520 {
+                    return GovernorAction::None;
                 }
+                GovernorAction::SoftEvict
             }
-        }
+        };
+        self.last_reclaim = Some(now);
+        action
     }
 
-    pub fn record_reclaim_yield(&mut self, freed_kb: usize) {
-        if freed_kb < 512 {
+    /// Cache bytes dropped, including estimated atlas storage. This is not an RSS delta.
+    pub fn record_reclaim_yield(&mut self, rgba_bytes: usize, gpu_bytes: u64) {
+        if gpu_bytes.saturating_add(rgba_bytes as u64) < 512 * 1024 {
             self.low_yield_streak = self.low_yield_streak.saturating_add(1);
         } else {
             self.low_yield_streak = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod governor_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_foreground_does_not_consume_the_background_cooldown() {
+        let mut gov = AndroidMemoryGovernor::default();
+        let now = Instant::now();
+        assert!(matches!(gov.sample(false, now, 300 << 20, false), GovernorAction::None));
+        assert!(gov.last_reclaim.is_none());
+        gov.last_check = Some(now);
+        assert!(matches!(gov.tick(true), GovernorAction::SoftEvict));
+        assert!(matches!(gov.tick(true), GovernorAction::None));
+    }
+
+    #[test]
+    fn a_transition_must_not_downgrade_emergency_pressure() {
+        let mut gov = AndroidMemoryGovernor::default();
+        let now = Instant::now();
+        let high = EMERGENCY_ENTER_MB << 20;
+        assert!(matches!(gov.sample(false, now, high, true), GovernorAction::AggressiveEvict));
+        assert!(gov.last_transition_evict.is_none());
+        assert!(matches!(gov.sample(false, now, high, true), GovernorAction::None));
+        assert!(matches!(
+            gov.sample(false, now + EMERGENCY_INTERVAL, high, false),
+            GovernorAction::AggressiveEvict
+        ));
+    }
+
+    #[test]
+    fn low_yield_uses_cache_bytes_and_resets_at_512_kib() {
+        let mut gov = AndroidMemoryGovernor::default();
+        gov.record_reclaim_yield(256 * 1024, 256 * 1024 - 1);
+        gov.record_reclaim_yield(0, 0);
+        assert_eq!(gov.low_yield_streak, 2);
+        gov.record_reclaim_yield(256 * 1024, 256 * 1024);
+        assert_eq!(gov.low_yield_streak, 0);
     }
 }
 

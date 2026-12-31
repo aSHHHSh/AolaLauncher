@@ -237,23 +237,6 @@ impl MainWindow {
             return;
         }
 
-        if let WindowEvent::KeyboardInput {
-            event: KeyEvent {
-                logical_key: Key::Named(NamedKey::F1),
-                state,
-                repeat,
-                ..
-            },
-            is_synthetic: false,
-            ..
-        } = &event
-        {
-            if *state == ElementState::Pressed && !*repeat {
-                let _ = self.event_loop_proxy.send_event(RuffleEvent::AolaPanel);
-            }
-            return;
-        }
-
         if self.gui.handle_event(&event) {
             // Event consumed by GUI.
             return;

@@ -17,6 +17,7 @@ mod mod_ui;
 mod pacing;
 mod panel_ui;
 mod prefs;
+mod reclaim;
 mod team_script_ui;
 
 use backends::AndroidUserEvent;
@@ -26,6 +27,7 @@ use gesture::{GestureAction, GesturePhase, TouchGestureMachine, TouchMode};
 use login_bridge::AndroidLoginSession;
 use pacing::{DisplayRefreshInfo, DynamicResController, EffectiveFpsPlan, FractionalPacer};
 use panel_ui::{AndroidPanelUi, PanelTab, PerfMetrics};
+use reclaim::TrimSource;
 use ruffle_core::events::{
     KeyDescriptor, LogicalKey, MouseButton as RuffleMouseButton, MouseWheelDelta,
     NamedKey as RuffleNamedKey, PhysicalKey as RufflePhysicalKey, PlayerEvent, TextControlCode,
@@ -1496,10 +1498,7 @@ impl AndroidRuffleApp {
                 self.panel.status_toast = "已清理加载转圈与残留提示".into();
             }
             "release_mem" => {
-                let (evicted, freed_kb) = self.release_idle_memory(false);
-                self.panel.status_toast = format!(
-                    "已释放闲置缓存：回收 {evicted} 个冷资源（约 {freed_kb} KB）"
-                );
+                self.request_trim(TrimSource::Manual, false);
             }
             "touch_mode" => {
                 self.reset_gesture_safely();
@@ -1662,18 +1661,29 @@ impl AndroidRuffleApp {
         call_kotlin_request_refresh_rate(&self.android_app, prefs::target_fps());
     }
 
-    fn release_idle_memory(&mut self, aggressive: bool) -> (usize, usize) {
-        let (evicted, freed_bytes) = ruffle_core::aola_spine::evict_idle_caches(aggressive);
+    fn request_trim(&mut self, source: TrimSource, aggressive: bool) {
         if aggressive {
             self.panel.mod_ui.clear_thumbs();
         }
-        ruffle_core::aola_motion_interp::mark_scene_cut();
-        // NEVER call request_clear_loading() here! Background memory trims must not
-        // forcibly close in-game modals/panels that the player just opened.
-        if let Some(desc) = &self.descriptors {
-            desc.device.poll(wgpu::PollType::Poll).ok();
+        // Trimming must never close in-game modals or other loading panels.
+        self.engine.request_trim(source, aggressive);
+    }
+
+    fn check_memory(&mut self) {
+        match self.mem_gov.tick(self.in_background) {
+            mem_gov::GovernorAction::None => {}
+            mem_gov::GovernorAction::SoftEvict => self.request_trim(TrimSource::Governor, false),
+            mem_gov::GovernorAction::AggressiveEvict => self.request_trim(TrimSource::Governor, true),
         }
-        (evicted, freed_bytes / 1024)
+    }
+
+    fn set_background(&mut self, background: bool) {
+        let entering = background && !self.in_background;
+        self.in_background = background;
+        // Rendering stops here, so the next frame cannot perform this check.
+        if entering {
+            self.check_memory();
+        }
     }
 
     fn spawn_network_probe(&mut self) {
@@ -1707,18 +1717,7 @@ impl AndroidRuffleApp {
         if run_logic {
             self.poll_async_workers();
 
-            // Adaptive Android memory governor (battle-exit & RSS hysteresis, never stalls combat).
-            match self.mem_gov.tick(self.in_background) {
-                mem_gov::GovernorAction::None => {}
-                mem_gov::GovernorAction::SoftEvict => {
-                    let (_, freed_kb) = self.release_idle_memory(false);
-                    self.mem_gov.record_reclaim_yield(freed_kb);
-                }
-                mem_gov::GovernorAction::AggressiveEvict => {
-                    let (_, freed_kb) = self.release_idle_memory(true);
-                    self.mem_gov.record_reclaim_yield(freed_kb);
-                }
-            }
+            self.check_memory();
             let in_battle_now = ruffle_core::aola_telemetry::is_in_battle();
             if in_battle_now != self.last_battle_state_traced {
                 self.last_battle_state_traced = in_battle_now;
@@ -1789,10 +1788,7 @@ impl AndroidRuffleApp {
         }
 
         if std::mem::take(&mut self.panel.release_memory_requested) {
-            let (evicted, freed_kb) = self.release_idle_memory(false);
-            self.panel.status_toast = format!(
-                "已释放闲置缓存：回收 {evicted} 个冷资源（约 {freed_kb} KB）"
-            );
+            self.request_trim(TrimSource::Manual, false);
         }
         if std::mem::take(&mut self.panel.render_scale_changed) {
             self.effective_scale_pct = prefs::render_scale_pct();
@@ -2124,7 +2120,7 @@ impl ApplicationHandler<AndroidUserEvent> for AndroidRuffleApp {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.suspended = true;
-        self.in_background = true;
+        self.set_background(true);
         self.redraw_pending = false;
         self.reset_gesture_safely();
         self.egui_captured_touch_id = None;
@@ -2353,7 +2349,7 @@ impl ApplicationHandler<AndroidUserEvent> for AndroidRuffleApp {
                 }
             }
             AndroidUserEvent::SetBackground(bg) => {
-                self.in_background = bg;
+                self.set_background(bg);
                 if bg {
                     self.reset_gesture_safely();
                     self.engine.set_volume(0.0);
@@ -2381,12 +2377,27 @@ impl ApplicationHandler<AndroidUserEvent> for AndroidRuffleApp {
             }
             AndroidUserEvent::MemoryPressure(level) => {
                 self.last_memory_pressure = level;
-                if level >= 15 {
-                    self.release_idle_memory(true);
-                } else if level >= 10 {
-                    self.release_idle_memory(false);
+                // TRIM_MEMORY_UI_HIDDEN (20) is handled by set_background, not an emergency.
+                if level >= 10 && level != 20 {
+                    self.request_trim(TrimSource::System, level >= 15);
                 }
                 self.sync_live_status();
+            }
+            AndroidUserEvent::MemoryReclaimed { request, stats } => {
+                if request.governor {
+                    self.mem_gov.record_reclaim_yield(stats.rgba_bytes, stats.gpu_bytes);
+                }
+                if let Some(desc) = &self.descriptors {
+                    desc.device.poll(wgpu::PollType::Poll).ok();
+                }
+                if request.manual {
+                    self.panel.status_toast = format!(
+                        "清理 {} 张纹理（估计 {} KiB）、{} 项资源和 {} KiB RGBA 缓存",
+                        stats.gpu_entries, stats.gpu_bytes / 1024, stats.assets, stats.rgba_bytes / 1024
+                    );
+                    self.force_blit = true;
+                    if let Some(s) = &self.surface { s.window.request_redraw(); }
+                }
             }
             AndroidUserEvent::NetworkChanged(available) => {
                 let was_offline = self.network_offline;

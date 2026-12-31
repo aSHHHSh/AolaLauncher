@@ -455,10 +455,12 @@ pub fn has_packs() -> bool {
 /// Drops unconsumed decoded RGBA buffers inside custom `PACKS` SpineAssets (they
 /// re-decode asynchronously on demand if their GPU textures are ever evicted) and
 /// publishes current mod pack memory stats to `aola_telemetry`.
-pub fn evict_idle_rgba(aggressive: bool) {
+/// Returns the number of decoded RGBA bytes dropped.
+pub fn evict_idle_rgba(aggressive: bool) -> usize {
     let Ok(packs) = PACKS.read() else {
-        return;
+        return 0;
     };
+    let mut freed = 0usize;
     let mut total_rgba = 0usize;
     for pack in packs.values() {
         for slot in [
@@ -474,12 +476,13 @@ pub fn evict_idle_rgba(aggressive: bool) {
         .flatten()
         {
             if aggressive {
-                slot.drop_unconsumed_rgba();
+                freed = freed.saturating_add(slot.drop_unconsumed_rgba());
             }
             total_rgba = total_rgba.saturating_add(slot.rgba_bytes());
         }
     }
     crate::aola_telemetry::update_mod_stats(packs.len() as u64, total_rgba as u64);
+    freed
 }
 
 pub fn is_bound(id: u32) -> bool {

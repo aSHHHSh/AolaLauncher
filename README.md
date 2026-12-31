@@ -16,7 +16,9 @@
 
 ### Android ARM64
 
-安卓端已接入共用的 Ruffle 引擎，优化了高刷屏帧调度、切回前台时的帧统计、缩略图内存和画面触控对齐。原生库已通过 ARM64 交叉编译与 16 KB 加载段对齐检查。完整 APK 和真机表现尚待验证。
+安卓端已接入共用的 Ruffle 引擎，优化了高刷屏帧调度、切回前台时的帧统计、缩略图内存和画面触控对齐。原生库已通过 ARM64 交叉编译与 16 KB 加载段对齐检查。调试 APK 已完成离线构建与签名检查。实际帧率、内存和温控仍需真机验证。
+
+回收请求会在引擎线程合并处理，分别记录 CPU 缓冲字节和估算的 GPU 纹理字节。切图提示不会降低紧急回收的优先级。
 
 [查看安卓构建步骤、离线测试和真机验收说明](AolaLauncherAndroid/README.md)
 
@@ -24,7 +26,7 @@
 
 [查看 Windows 功能速查](AolaLauncher/WINDOWS_FEATURES.md) · 顶部菜单、F1 控制面板、内置插件、改模工坊与快捷键
 
-桌面端主窗口使用 **星启（ASH优化版本 联系邮箱2195227508@qq.com）**。本次更新统一了启动器、播放器、登录窗口和改模工坊的图标，沿用上一版的高刷与计时设置。
+桌面端主窗口使用 **星启（ASH优化版本 联系邮箱2195227508@qq.com）**。启动器、播放器、登录窗口和改模工坊统一使用新图标。性能测试版 05 沿用 04 的高刷、插值与计时设置。
 
 | 位置 | 改动 |
 | --- | --- |
@@ -32,6 +34,8 @@
 | 游戏渲染 | 将绘制时间计入每帧预算。卡顿后重新安排下一帧，避免集中补画。显示目标与游戏逻辑分开。 |
 | 画面与输入 | 菜单和画面使用相同的物理像素边界。按实际渲染尺寸换算点击位置与输入法候选框位置。 |
 | 图片和内存 | 减少 RGBA 转换中的临时副本。动态战斗背景逐帧上传成功后释放对应的 CPU 像素，保留纹理供下次播放。 |
+| 高刷缓存 | 可重建贴图按空闲时间回收。普通绘制分批检查冷资源，保留仍在使用的脚本缓存。 |
+| 改模工坊 | 启动时打开空白项目，选择示例后才读取内置资源。 |
 | 对战头像 | 读盘、下载、缩放放到后台，最多同时处理 4 项。缓存最多保留 160 张纹理，优先淘汰最久没用的头像。 |
 
 ### Windows 端怎么记录卡顿
@@ -44,7 +48,7 @@
 
 ### 获取和维护
 
-当前开发版以 [本仓库 main 分支](https://github.com/aSHHHSh/AolaLauncher) 的源码为准，可按下方[构建说明](#从源码构建)编译。桌面版已包含整合后的 Ruffle 源码，改动同名模块时请同步更新 `AolaLauncher/desktop/` 中的对应副本。许可和原作者的版本记录保留在下方。
+当前开发版以 [本仓库 main 分支](https://github.com/aSHHHSh/AolaLauncher) 的源码为准，可按下方[构建说明](#从源码构建)编译。桌面播放器的改动统一维护在 `AolaLauncher/upstream/ruffle/`。许可和原作者的版本记录保留在下方。
 
 > 本登录器为非官方开源工具，仅供个人学习与兼容性研究，请勿商用或用于作弊。
 
@@ -154,7 +158,7 @@
 | `AolaLauncher/src/` | 启动器（Rust）：获取入口 SWF、拉起播放器、交接登录会话 |
 | `AolaLauncher/login/` | 登录窗（C# + WebView2），产物 `aola-login.exe` |
 | `AolaLauncher/workshop/` | 独立「改模工坊」（C# + WebView2），产物 `xingqi-workshop.exe` |
-| `AolaLauncher/desktop/` | 桌面模块的补丁副本和旧版集成脚本 |
+| `AolaLauncher/desktop/` | 桌面源码检查脚本和内存观测工具 |
 | `AolaLauncher/upstream/ruffle/` | 自维护的 Ruffle 分支，基线提交见 `ruffle-revision.txt` |
 | `AolaLauncher/packaging/` | 单文件 exe 打包脚本 |
 | `AolaLauncher/assets/` | 图标与资源 |
@@ -169,6 +173,8 @@ cd AolaLauncher
 ```
 
 产物输出到 `AolaLauncher/dist-release`（包含 `xingqi-launcher.exe`、`ruffle_desktop.exe`、`xingqi-workshop.exe`、`aola-login.exe` 与 WebView2 依赖）。
+
+构建会先只读检查整合版源码，缺失关键文件时停止并列出路径。命令行和桌面面板共用快照解析和录制格式。有关源码维护、回放测试和对比官方基线的步骤，见[桌面版说明](AolaLauncher/README.md#维护源码)。
 
 ## 许可
 

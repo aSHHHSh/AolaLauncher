@@ -51,6 +51,10 @@ pub enum AndroidUserEvent {
     SetBackground(bool),
     SetOverlayOccluded(bool),
     MemoryPressure(i32),
+    MemoryReclaimed {
+        request: crate::reclaim::TrimRequest,
+        stats: ruffle_core::aola_spine::SpineReclaimStats,
+    },
     ThermalState(i32),
     NetworkChanged(bool),
     ProbeNetwork,

@@ -8,7 +8,7 @@ $overlay = Join-Path $PSScriptRoot 'upstream/ruffle'
 foreach ($file in @(
     "$common/core/Cargo.toml", "$common/tools/asc/asc.jar", "$common/swf/Cargo.toml",
     "$overlay/Cargo.toml", "$overlay/Cargo.lock", "$overlay/android/Cargo.toml",
-    "$overlay/core/src/aola_spine.rs", "$overlay/render/wgpu/src/target.rs",
+    "$common/core/src/aola_spine.rs", "$overlay/render/wgpu/src/target.rs",
     "$overlay/render/wgpu/src/pixel_bender.rs"
 )) {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "安卓构建缺少源文件 $file" }

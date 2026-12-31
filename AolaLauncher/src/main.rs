@@ -1,5 +1,8 @@
+// Keep the CLI and the native panel on the same snapshot and v1 recording schema.
+#[path = "../upstream/ruffle/desktop/src/insight.rs"]
 mod insight;
 mod entry;
+#[path = "../upstream/ruffle/desktop/src/recording.rs"]
 mod recording;
 use std::io::{BufRead, BufReader, Write};
 

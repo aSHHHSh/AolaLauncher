@@ -7,6 +7,7 @@ use crate::backends::{
     LocalTaskQueue,
 };
 use crate::login_bridge::{AndroidExternalInterfaceProvider, AndroidLoginSession};
+use crate::reclaim::{PendingTrim, TrimSource};
 use ruffle_common::duration::FloatDuration;
 use ruffle_core::backend::navigator::SocketMode;
 use ruffle_core::backend::storage::MemoryStorageBackend;
@@ -45,6 +46,7 @@ pub struct EngineSharedState {
     pub scene_ready: AtomicBool,
     pub ime_active: AtomicBool,
     pub poll_queued: AtomicBool,
+    trim: PendingTrim,
     pub last_logic_us: AtomicU64,
     pub last_render_us: AtomicU64,
     pub last_input_queue_us: AtomicU64,
@@ -62,6 +64,7 @@ impl Default for EngineSharedState {
             scene_ready: AtomicBool::new(false),
             ime_active: AtomicBool::new(false),
             poll_queued: AtomicBool::new(false),
+            trim: PendingTrim::default(),
             last_logic_us: AtomicU64::new(0),
             last_render_us: AtomicU64::new(0),
             last_input_queue_us: AtomicU64::new(0),
@@ -103,6 +106,7 @@ enum EngineCmd {
     StartPlayer(StartPlayerArgs, mpsc::SyncSender<Result<Option<TextureSnapshot>, String>>),
     StopPlayer(mpsc::SyncSender<()>),
     PollTasks,
+    Trim,
     FlushInput,
     ResetClock,
     SetVolume(f32),
@@ -199,7 +203,24 @@ impl EngineThread {
                 let mut applied_speed_rate = 1.0_f64;
 
                 while let Ok(cmd) = rx.recv() {
+                    // The Spine atlas cache is local to the thread that calls Player::render.
+                    // Drain on any command so a full channel cannot lose a pending trim.
+                    if let Some(request) = shared_bg.trim.take() {
+                        #[cfg(target_os = "android")]
+                        if request.aggressive
+                            && let Some(pl) = &player
+                            && let Ok(mut p) = pl.lock()
+                        {
+                            p.reclaim_emergency_scripts();
+                        }
+                        let stats = ruffle_core::aola_spine::evict_idle_caches_with_stats(
+                            request.aggressive,
+                        );
+                        ruffle_core::aola_motion_interp::mark_scene_cut();
+                        let _ = proxy.send_event(AndroidUserEvent::MemoryReclaimed { request, stats });
+                    }
                     match cmd {
+                        EngineCmd::Trim => {}
                         EngineCmd::StartPlayer(args, reply) => {
                             player = None;
                             shared_bg.has_player.store(false, Ordering::Release);
@@ -551,6 +572,12 @@ impl EngineThread {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self.tx.send(EngineCmd::StopPlayer(reply_tx)).is_ok() {
             let _ = reply_rx.recv();
+        }
+    }
+
+    pub fn request_trim(&self, source: TrimSource, aggressive: bool) {
+        if self.shared.trim.request(source, aggressive) {
+            let _ = self.tx.try_send(EngineCmd::Trim);
         }
     }
 

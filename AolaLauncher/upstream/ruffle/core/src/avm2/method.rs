@@ -255,7 +255,7 @@ impl<'gc> Method<'gc> {
         } else {
             MethodKind::Bytecode {
                 verified_info: Lock::new(None),
-                last_used_frame: Cell::new(0),
+                last_used_ms: Cell::new(0),
             }
         };
 
@@ -324,10 +324,10 @@ impl<'gc> Method<'gc> {
         match &self.0.method_kind {
             MethodKind::Bytecode {
                 verified_info,
-                last_used_frame,
+                last_used_ms,
             } => {
-                let now = crate::aola_display_cache::current_frame();
-                last_used_frame.set(now);
+                let now = crate::aola_display_cache::current_ms();
+                last_used_ms.set(now);
                 if verified_info.get().is_none() {
                     let info = crate::avm2::verify::verify_method(activation, self)?;
                     let gc_info = Gc::new(activation.gc(), info);
@@ -360,15 +360,15 @@ impl<'gc> Method<'gc> {
     pub fn evict_verified_if_idle(
         self,
         mc: &Mutation<'gc>,
-        current_frame: u64,
-        idle_frames: u64,
+        now_ms: u64,
+        idle_ms: u64,
     ) -> usize {
         if let MethodKind::Bytecode {
             verified_info,
-            last_used_frame,
+            last_used_ms,
         } = &self.0.method_kind
             && let Some(info) = verified_info.get()
-            && current_frame.saturating_sub(last_used_frame.get()) >= idle_frames
+            && now_ms.saturating_sub(last_used_ms.get()) >= idle_ms
         {
             let bytes = info.parsed_code.capacity()
                 * std::mem::size_of::<crate::avm2::op::Op<'gc>>()
@@ -578,7 +578,7 @@ pub enum MethodKind<'gc> {
     Bytecode {
         verified_info: Lock<Option<Gc<'gc, VerifiedMethodInfo<'gc>>>>,
         #[collect(require_static)]
-        last_used_frame: Cell<u64>,
+        last_used_ms: Cell<u64>,
     },
     Native {
         #[collect(require_static)]

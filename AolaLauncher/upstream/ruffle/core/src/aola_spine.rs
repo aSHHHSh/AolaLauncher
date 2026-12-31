@@ -2321,14 +2321,17 @@ thread_local! {
 }
 
 impl SpineAsset {
-    /// Byte-budget + idle-expiry LRU GPU atlas page cache (192 MB active budget, 15s idle
-    /// expiry) with zero-stall background PNG re-decode on eviction.
+    /// GPU atlas page cache with a platform-specific byte budget, 30s idle expiry
+    /// and background PNG re-decode on eviction.
     fn ensure_gpu_bitmap(
         self: &Arc<Self>,
         key: &str,
         page: usize,
         renderer: &mut dyn RenderBackend,
     ) -> Option<BitmapHandle> {
+        #[cfg(target_os = "android")]
+        const MAX_GPU_BYTES: u64 = 96 * 1024 * 1024;
+        #[cfg(not(target_os = "android"))]
         const MAX_GPU_BYTES: u64 = 256 * 1024 * 1024;
         const IDLE_EXPIRY: Duration = Duration::from_secs(30);
         let now = Instant::now();
@@ -3297,23 +3300,46 @@ impl SpineAsset {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpineReclaimStats {
+    pub gpu_entries: usize,
+    pub assets: usize,
+    /// Estimated size of evicted atlas pages. Other handles may still keep them alive.
+    pub gpu_bytes: u64,
+    /// Decoded RGBA bytes dropped from regular and custom assets.
+    pub rgba_bytes: usize,
+}
+
+/// Returns the counts of evicted GPU entries and registry assets.
+pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
+    let stats = evict_idle_caches_with_stats(aggressive);
+    (stats.gpu_entries, stats.assets)
+}
+
+/// Call on the render thread that owns the thread-local GPU bitmap cache.
 /// Evicts idle Spine GPU atlas textures, unconsumed decoded RGBA buffers (both in
 /// the standard Spine registry and in local custom `PACKS`), and (when `aggressive`)
 /// trims the Spine asset registry to the 32 most recently used entries.
-pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
+pub fn evict_idle_caches_with_stats(aggressive: bool) -> SpineReclaimStats {
+    let mut stats = SpineReclaimStats::default();
     let now = Instant::now();
     let gpu_expiry = if aggressive {
         Duration::from_secs(10)
     } else {
         Duration::from_secs(30)
     };
-    let (evicted_gpu, remaining_gpu) = SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
-        let before = map.len();
-        map.retain(|_, e| now.duration_since(e.last_used) < gpu_expiry);
-        (before.saturating_sub(map.len()), map.len())
+    let remaining_gpu = SPINE_GPU_BITMAPS.with_borrow_mut(|map| {
+        map.retain(|_, entry| {
+            let keep = now.duration_since(entry.last_used) < gpu_expiry;
+            if !keep {
+                stats.gpu_entries += 1;
+                stats.gpu_bytes = stats.gpu_bytes.saturating_add(entry.bytes);
+            }
+            keep
+        });
+        map.len()
     });
 
-    let mut evicted_assets = 0usize;
     let mut newly_evicted = Vec::new();
     let mut remaining_assets = 0usize;
     let mut remaining_rgba_bytes = 0usize;
@@ -3322,7 +3348,7 @@ pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
         // Drop any unconsumed decoded RGBA buffers on assets not used very recently.
         for (lu, asset) in map.values() {
             if aggressive || cur_tick.saturating_sub(*lu) > 24 {
-                asset.drop_unconsumed_rgba();
+                stats.rgba_bytes = stats.rgba_bytes.saturating_add(asset.drop_unconsumed_rgba());
             }
         }
         let target_cap = if aggressive { 32 } else { MAX_REGISTRY_ENTRIES };
@@ -3336,7 +3362,7 @@ pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
             };
             map.remove(&oldest_k);
             newly_evicted.push(oldest_k);
-            evicted_assets += 1;
+            stats.assets += 1;
         }
         remaining_assets = map.len();
         for (_, asset) in map.values() {
@@ -3353,8 +3379,10 @@ pub fn evict_idle_caches(aggressive: bool) -> (usize, usize) {
         remaining_gpu as u64,
         remaining_rgba_bytes as u64,
     );
-    crate::aola_local_appearance::evict_idle_rgba(aggressive);
-    (evicted_gpu, evicted_assets)
+    stats.rgba_bytes = stats
+        .rgba_bytes
+        .saturating_add(crate::aola_local_appearance::evict_idle_rgba(aggressive));
+    stats
 }
 
 fn registry() -> &'static Mutex<HashMap<String, (u64, Arc<SpineAsset>)>> {
@@ -3746,6 +3774,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reclaim_counts_expired_atlas_bytes_only_on_the_owning_thread() {
+        #[derive(Debug)]
+        struct TestTexture;
+        impl ruffle_render::bitmap::BitmapHandleImpl for TestTexture {}
+
+        let now = Instant::now();
+        SPINE_GPU_BITMAPS.with_borrow_mut(|cache| {
+            for (page, idle, bytes) in [(0, 35, 1 << 20), (1, 32, 4096), (2, 0, 1024)] {
+                cache.insert(
+                    ("test".into(), page),
+                    SpineGpuEntry {
+                        last_used: now - Duration::from_secs(idle),
+                        bytes,
+                        handle: BitmapHandle(Arc::new(TestTexture)),
+                    },
+                );
+            }
+        });
+        let other = std::thread::spawn(|| evict_idle_caches_with_stats(false));
+        assert_eq!(other.join().unwrap().gpu_entries, 0);
+        let report = evict_idle_caches_with_stats(false);
+        assert_eq!(report.gpu_entries, 2);
+        assert_eq!(report.gpu_bytes, (1 << 20) + 4096);
+        SPINE_GPU_BITMAPS.with_borrow_mut(|cache| {
+            assert_eq!(cache.len(), 1);
+            assert_eq!(cache.drain().next().unwrap().1.bytes, 1024);
+        });
+    }
+
+    #[test]
     fn visual_mod_builds_static_and_round_portraits() {
         let image = image::RgbaImage::from_pixel(64, 96, image::Rgba([210, 130, 55, 255]));
         let mut png = std::io::Cursor::new(Vec::new());
@@ -3754,6 +3812,8 @@ mod tests {
         let portrait = SpineAsset::from_static_portrait(png.clone()).unwrap();
         let round = SpineAsset::from_round_portrait(&png).unwrap();
         assert_eq!(portrait.pages.len(), 1);
+        assert_eq!(portrait.drop_unconsumed_rgba(), 64 * 96 * 4);
+        assert_eq!(portrait.drop_unconsumed_rgba(), 0);
         assert_eq!(round.pages.len(), 1);
         assert_eq!(portrait.setup_bounds.2 - portrait.setup_bounds.0, 64.0);
         assert_eq!(portrait.setup_bounds.3 - portrait.setup_bounds.1, 96.0);

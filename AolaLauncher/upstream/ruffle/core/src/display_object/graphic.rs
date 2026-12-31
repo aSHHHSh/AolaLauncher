@@ -176,13 +176,13 @@ impl<'gc> Graphic<'gc> {
         new_handle
     }
 
-    pub(crate) fn evict_idle_gpu_resources(self, current_frame: u64, idle_frames: u64) -> usize {
+    pub(crate) fn evict_idle_gpu_resources(self, now_ms: u64, idle_ms: u64) -> usize {
         self.0
             .shared
             .get()
             .scaled_handle
             .borrow_mut()
-            .evict_if_idle(current_frame, idle_frames)
+            .evict_if_idle(now_ms, idle_ms)
     }
 }
 
