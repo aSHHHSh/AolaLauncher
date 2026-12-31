@@ -37,6 +37,7 @@ struct MainWindow {
     /// Moves are coalesced, so that a movie with slow mouse handlers sees only
     /// the latest position instead of every move queued while it was busy.
     mouse_move_pending: bool,
+    cursor_repaint_pending: bool,
     ime_composing: bool,
     last_key_text: Option<(char, Instant)>,
 
@@ -160,10 +161,12 @@ impl MainWindow {
         }
         if matches!(event, WindowEvent::RedrawRequested) {
             self.redraw_pending = false;
+            self.cursor_repaint_pending = false;
             // Don't render when nobody can see the result: while minimized, the
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
             if !self.minimized && !self.occluded {
+                let redraw = Instant::now();
                 let effective_fps = crate::aola_window::resolve_effective_render_fps(
                     self.gui.window(),
                     self.focused,
@@ -206,7 +209,7 @@ impl MainWindow {
                     player.render();
                     ruffle_core::aola_telemetry::record_render_us(t0.elapsed().as_micros() as u64);
                 }
-                self.gui.render(player_guard);
+                self.gui.render(player_guard, redraw, effective_fps);
                 if effective_fps > 0 && should_render_movie {
                     self.next_render_time =
                         next_render_deadline(self.next_render_time, started, effective_fps);
@@ -237,7 +240,23 @@ impl MainWindow {
             return;
         }
 
+<<<<<<< HEAD
         if self.gui.handle_event(&event) {
+=======
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Focused(true) | WindowEvent::Resized(_)) {
+            crate::aola_window::invalidate_refresh_rate();
+        }
+        if matches!(event, WindowEvent::Focused(_) | WindowEvent::Occluded(_)) {
+            crate::perf::reset_live();
+        }
+        // A stream of pointer motion over the movie must not submit extra
+        // FIFO frames between movie deadlines. UI controls still repaint immediately.
+        let defer_cursor = matches!(event, WindowEvent::CursorMoved { .. })
+            && self.focused && self.last_logic_tick.is_some()
+            && crate::aola_window::target_fps() > 0;
+        if self.gui.handle_main_event(&event, defer_cursor.then_some(&mut self.cursor_repaint_pending)) {
+>>>>>>> d01317b38201fdd6b0c0cf8b6f6a3c6fb50d9c87
             // Event consumed by GUI.
             return;
         }
@@ -251,7 +270,11 @@ impl MainWindow {
                 // now, but it has to be polled, and it wouldn't tell us anything
                 // new: macOS reports minimized windows as occluded instead, and
                 // on Wayland it always returns `None`.)
-                self.minimized = size.width == 0 && size.height == 0;
+                let minimized = size.width == 0 && size.height == 0;
+                if minimized != self.minimized {
+                    crate::perf::reset_live();
+                }
+                self.minimized = minimized;
                 crate::aola_memory_governor::set_window_minimized(self.minimized);
 
                 if let Some(mut player) = self.player.get() {
@@ -649,7 +672,7 @@ impl MainWindow {
         );
 
         let ready = !self.minimized && !self.occluded && !self.redraw_pending
-            && (dirty || (playing && effective_fps > 0
+            && (dirty || self.cursor_repaint_pending || (playing && effective_fps > 0
                 && ruffle_core::aola_motion_interp::has_active_motion_or_spine()));
         // Logic can consume most of a frame. Recheck the clock after ticking,
         // and leave expired slots alone while idle so the next input can draw.
@@ -662,6 +685,25 @@ impl MainWindow {
             self.gui.window().request_redraw();
         }
         self.next_frame_time = next_wakeup;
+    }
+
+    fn refresh_movie_viewport(&mut self) {
+        let size = self.gui.window().inner_size();
+        if size.width == 0 || size.height == 0 {
+            return; // Restoring the window will update the viewport.
+        }
+        if let Some(mut player) = self.player.get() {
+            let old = player.viewport_dimensions();
+            let new = self.gui.render_dimensions(size);
+            // Switching between filters at the same scale needs only a new blit.
+            if (old.width, old.height, old.scale_factor) != (new.width, new.height, new.scale_factor) {
+                player.set_viewport_dimensions(new);
+                // The F1 panel can have focus. Populate the new texture even under the background cap.
+                self.movie_render_due = true;
+            }
+        }
+        self.sync_ime_cursor_area();
+        self.gui.window().request_redraw();
     }
 
     fn sync_ime_cursor_area(&self) {
@@ -892,6 +934,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 occluded: false,
                 mouse_pos: PhysicalPosition::new(0.0, 0.0),
                 mouse_move_pending: false,
+                cursor_repaint_pending: false,
                 ime_composing: false,
                 last_key_text: None,
                 modifiers: Modifiers::default(),
@@ -951,12 +994,11 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
             (Some(main_window), RuffleEvent::AolaRenderScale(scale)) => {
                 crate::aola_window::set_render_scale(scale);
-                let size = main_window.gui.window().inner_size();
-                main_window.window_event(event_loop, WindowEvent::Resized(size));
+                main_window.refresh_movie_viewport();
             }
             (Some(main_window), RuffleEvent::AolaSpatialScale(active)) => {
                 crate::aola_window::set_spatial_scale(active);
-                main_window.gui.window().request_redraw();
+                main_window.refresh_movie_viewport();
             }
             (Some(main_window), RuffleEvent::AolaPanel) => {
                 let now = std::time::Instant::now();
@@ -1056,7 +1098,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
             (Some(main_window), RuffleEvent::AolaSuperRes(mode)) => {
                 crate::aola_window::set_super_res_mode(mode);
-                main_window.gui.window().request_redraw();
+                main_window.refresh_movie_viewport();
             }
 
             (Some(main_window), RuffleEvent::AolaReload) => {

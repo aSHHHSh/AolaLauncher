@@ -1402,6 +1402,7 @@ fn show_graphics_page(
                     }
                 }
             });
+            crate::aola_window::show_image_controls(ui, events);
             ui.label("高帧率设置");
             let current_fps = crate::aola_window::target_fps();
             ui.horizontal_wrapped(|ui| {
@@ -1484,20 +1485,12 @@ fn show_graphics_page(
 
     ui.add_space(8.0);
     glass_card(ui).show(ui, |ui| {
-        ui.strong("高清资源与渲染比例");
+        ui.strong("高清资源与渲染质量");
         ui.label("渲染质量");
         ui.horizontal_wrapped(|ui| {
             for (label, quality) in [("流畅", "medium"), ("均衡", "high"), ("高清", "best")] {
                 if ui.button(label).clicked() {
                     let _ = events.send_event(RuffleEvent::AolaQuality(quality));
-                }
-            }
-        });
-        ui.label("内部渲染比例");
-        ui.horizontal_wrapped(|ui| {
-            for scale in [75, 100, 150, 200] {
-                if ui.button(format!("{scale}%")).clicked() {
-                    let _ = events.send_event(RuffleEvent::AolaRenderScale(scale));
                 }
             }
         });
@@ -1522,7 +1515,7 @@ fn show_graphics_page(
             ));
             let mut smart_ws = crate::aola_memory_governor::is_smart_ws_trim_enabled();
             if ui
-                .checkbox(&mut smart_ws, "退战/切图自动精简工作集")
+                .checkbox(&mut smart_ws, "最小化满 60 秒后精简工作集")
                 .changed()
             {
                 crate::aola_memory_governor::set_smart_ws_trim_enabled(smart_ws);

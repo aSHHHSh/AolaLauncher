@@ -1,5 +1,6 @@
 use crate::custom_event::RuffleEvent;
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
     event_loop::EventLoopProxy,
@@ -61,12 +62,14 @@ pub const SPEED_PRESETS: [(u16, &str); 7] = [
     (400, "4.0x"),
 ];
 
-/// Super-resolution shader modes (`0` = off, `1` = FSR RCAS, `2` = Anime4K f32, `3` = Anime4K Strong).
-pub const SUPER_RES_PRESETS: [(u8, &str, &str); 4] = [
+/// Keep IDs 0–3 compatible with existing profiles. Only FSR 1 changes the source size.
+pub const FSR1_MODE: u8 = 4;
+pub const SUPER_RES_PRESETS: [(u8, &str, &str); 5] = [
     (0, "关闭", "超分 关"),
-    (1, "AMD FSR 锐化", "超分 FSR"),
-    (2, "Anime4K 动漫超分 (海报推荐)", "超分 Anime4K"),
-    (3, "Anime4K 强力超分", "超分 Anime4K+"),
+    (1, "RCAS 锐化", "RCAS 锐化"),
+    (2, "Anime4K", "超分 Anime4K"),
+    (3, "Anime4K 强力", "超分 Anime4K+"),
+    (FSR1_MODE, "FSR 1 质量 (1.5×)", "FSR 1 质量"),
 ];
 
 thread_local! {
@@ -75,6 +78,9 @@ thread_local! {
     static PREFS_LOADED: Cell<bool> = const { Cell::new(false) };
     static RENDER_SCALE: Cell<u16> = const { Cell::new(100) };
     static SUPER_RES_MODE: Cell<u8> = const { Cell::new(1) };
+    // Test entries override only this session. save_prefs always writes the saved choices.
+    static SESSION_FSR1: Cell<bool> = const { Cell::new(false) };
+    static SESSION_FPS: Cell<Option<u16>> = const { Cell::new(None) };
     static TARGET_FPS: Cell<u16> = const { Cell::new(0) };
     static SPEED_PERCENT: Cell<u16> = const { Cell::new(100) };
     static MUTED: Cell<bool> = const { Cell::new(false) };
@@ -96,6 +102,10 @@ pub fn init_prefs() {
         return;
     }
     PREFS_LOADED.set(true);
+    SESSION_FSR1.set(std::env::var_os("XINGQI_SESSION_FSR1").is_some_and(|v| v == "1"));
+    if std::env::var_os("XINGQI_SESSION_FPS").is_some_and(|v| v == "60") {
+        SESSION_FPS.set(Some(60));
+    }
     let Some(path) = prefs_file() else {
         return;
     };
@@ -124,7 +134,7 @@ pub fn init_prefs() {
             }
             "super_res" => {
                 if let Ok(mode) = val.parse::<u8>()
-                    && mode <= 3
+                    && mode <= FSR1_MODE
                 {
                     SUPER_RES_MODE.set(mode);
                 }
@@ -263,12 +273,17 @@ pub fn set_muted(muted: bool) {
 
 pub fn super_res_mode() -> u8 {
     init_prefs();
-    SUPER_RES_MODE.get()
+    if SESSION_FSR1.get() {
+        FSR1_MODE
+    } else {
+        SUPER_RES_MODE.get()
+    }
 }
 
 pub fn set_super_res_mode(mode: u8) {
     init_prefs();
-    if mode <= 3 {
+    if mode <= FSR1_MODE {
+        SESSION_FSR1.set(false);
         SUPER_RES_MODE.set(mode);
         save_prefs();
     }
@@ -276,15 +291,12 @@ pub fn set_super_res_mode(mode: u8) {
 
 #[allow(dead_code)]
 pub fn spatial_scale() -> bool {
-    init_prefs();
-    SUPER_RES_MODE.get() != 0
+    super_res_mode() != 0
 }
 
 #[allow(dead_code)]
 pub fn set_spatial_scale(active: bool) {
-    init_prefs();
-    SUPER_RES_MODE.set(if active { 1 } else { 0 });
-    save_prefs();
+    set_super_res_mode(u8::from(active));
 }
 
 pub fn set_render_scale(scale: u16) {
@@ -299,19 +311,27 @@ pub fn render_scale(width: u32, height: u32) -> f64 {
     if !enabled() {
         return 1.0;
     }
-    init_prefs();
-    (f64::from(RENDER_SCALE.get()) / 100.0)
-        .min(4096.0 / f64::from(width.max(height).max(1)))
+    configured_render_scale(width, height)
+}
+
+fn configured_render_scale(width: u32, height: u32) -> f64 {
+    let scale = if super_res_mode() == FSR1_MODE {
+        2.0 / 3.0
+    } else {
+        f64::from(RENDER_SCALE.get()) / 100.0
+    };
+    scale.min(4096.0 / f64::from(width.max(height).max(1)))
 }
 
 pub fn target_fps() -> u16 {
     init_prefs();
-    TARGET_FPS.get()
+    SESSION_FPS.get().unwrap_or_else(|| TARGET_FPS.get())
 }
 
 pub fn set_target_fps(fps: u16) {
     init_prefs();
     if FPS_PRESETS.iter().any(|(v, _)| *v == fps) {
+        SESSION_FPS.set(None);
         TARGET_FPS.set(fps);
         save_prefs();
     }
@@ -415,6 +435,27 @@ fn effective_render_fps(
     requested.min(monitor_hz)
 }
 
+// Winit calls EnumDisplaySettingsExW on Windows. Do not query it once per
+// input event and again for every redraw. Mode-only changes expire in 1 s.
+thread_local! {
+    static REFRESH: Cell<Option<(Instant, Option<u32>)>> = const { Cell::new(None) };
+}
+
+pub fn invalidate_refresh_rate() {
+    REFRESH.set(None);
+}
+
+fn cached_refresh(now: Instant, read: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    if let Some((sampled, hz)) = REFRESH.get()
+        && now.saturating_duration_since(sampled) < Duration::from_secs(1)
+    {
+        return hz;
+    }
+    let hz = read();
+    REFRESH.set(Some((now, hz)));
+    hz
+}
+
 /// Resolves the active display render FPS target (`0` = native SWF render cadence).
 pub fn resolve_effective_render_fps(window: &Window, focused: bool, minimized: bool) -> u16 {
     if minimized {
@@ -422,10 +463,11 @@ pub fn resolve_effective_render_fps(window: &Window, focused: bool, minimized: b
         return 0;
     }
     let effective = effective_render_fps(target_fps(), vsync_enabled(), focused, bg_fps_cap(), || {
-        window
-            .current_monitor()
-            .or_else(|| window.primary_monitor())
-            .and_then(|m| m.refresh_rate_millihertz())
+        cached_refresh(Instant::now(), || {
+            window.current_monitor()
+                .or_else(|| window.primary_monitor())
+                .and_then(|m| m.refresh_rate_millihertz())
+        })
     });
     LAST_EFFECTIVE_RENDER_FPS.set(effective);
     effective
@@ -493,12 +535,17 @@ pub fn show_fps_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
         return;
     }
     let current = target_fps();
+    let effective = LAST_EFFECTIVE_RENDER_FPS.get();
     let title = match current {
         0 => "帧率 原生".to_string(),
         FOLLOW_MONITOR_FPS => "帧率 跟随".to_string(),
+        v if effective > 0 && effective < v => format!("帧率 {v}→{effective}"),
         v => format!("帧率 {v}"),
     };
     ui.menu_button(title, |ui| {
+        if SESSION_FPS.get().is_some() {
+            ui.label("本次以 60 FPS 启动。手动选档后才保存新设置。");
+        }
         for (fps, label) in FPS_PRESETS {
             if ui.selectable_label(fps == current, label).clicked() {
                 let _ = events.send_event(RuffleEvent::AolaFrameRate(fps));
@@ -556,7 +603,6 @@ pub fn show_fps_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
 #[cfg(windows)]
 fn sample_process_cpu_percent() -> Option<f64> {
     use std::cell::RefCell;
-    use std::time::Instant;
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct FileTime {
@@ -581,6 +627,12 @@ fn sample_process_cpu_percent() -> Option<f64> {
     thread_local! {
         static STATE: RefCell<Option<(Instant, u64, f64)>> = const { RefCell::new(None) };
     }
+    let now = Instant::now();
+    if let Some((then, _, cached)) = STATE.with_borrow(|s| *s)
+        && now.saturating_duration_since(then) < Duration::from_millis(500)
+    {
+        return Some(cached);
+    }
     let mut c = FileTime::default();
     let mut e = FileTime::default();
     let mut k = FileTime::default();
@@ -590,7 +642,6 @@ fn sample_process_cpu_percent() -> Option<f64> {
         return None;
     }
     let total_100ns = k.as_u64().saturating_add(u.as_u64());
-    let now = Instant::now();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get() as f64)
         .unwrap_or(1.0)
@@ -628,6 +679,7 @@ pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
         return;
     }
     let tel = crate::perf::display_snapshot();
+    let recent = crate::present_stats::recent();
     let mot = ruffle_core::aola_motion_interp::perf_snapshot();
     let eff_fps = LAST_EFFECTIVE_RENDER_FPS.get();
     let target_str = if eff_fps == 0 {
@@ -674,7 +726,19 @@ pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
                             ui.label(target_str);
                             ui.end_row();
 
-                            ui.label("实际呈现");
+                            ui.label("最近 1 秒");
+                            ui.label(recent.map_or_else(|| "采样中".into(), |s| format!("{:.1} FPS", s.fps)));
+                            ui.end_row();
+
+                            ui.label("近 1 秒最长帧");
+                            ui.label(recent.map_or_else(|| "采样中".into(), |s| format!("{:.2} ms", s.max_frame_ms)));
+                            ui.end_row();
+
+                            ui.label("取帧与提交峰值");
+                            ui.label(recent.map_or_else(|| "采样中".into(), |s| format!("{:.2} ms", s.max_surface_ms)));
+                            ui.end_row();
+
+                            ui.label("近 512 帧平均");
                             ui.label(format!("{:.1} FPS", tel.actual_fps));
                             ui.end_row();
 
@@ -686,11 +750,11 @@ pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
                             ui.label(format!("{:.2} ms", mot.last_logic_us as f64 / 1000.0));
                             ui.end_row();
 
-                            ui.label("渲染耗时");
+                            ui.label("游戏绘制耗时");
                             ui.label(format!("{:.2} ms", tel.last_render_us as f64 / 1000.0));
                             ui.end_row();
 
-                            ui.label("帧间隔 P99");
+                            ui.label("近 512 帧 P99");
                             ui.label(format!("{:.2} ms", tel.p99_frame_ms));
                             ui.end_row();
 
@@ -698,7 +762,7 @@ pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
                             ui.label(cpu_str);
                             ui.end_row();
 
-                            ui.label("进程内存");
+                            ui.label("私有提交内存");
                             ui.label(mem_str);
                             ui.end_row();
 
@@ -712,6 +776,34 @@ pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
                         });
                 });
         });
+}
+
+pub fn show_image_controls(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
+    let current = super_res_mode();
+    let scale = RENDER_SCALE.get();
+    ui.label("画面处理");
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label, _) in SUPER_RES_PRESETS {
+            if ui.selectable_label(mode == current, label).clicked() {
+                let _ = events.send_event(RuffleEvent::AolaSuperRes(mode));
+            }
+        }
+    });
+    if current == FSR1_MODE {
+        ui.weak(format!("内部宽高按 2/3 渲染，经 EASU 放大、RCAS 锐化。切回其他模式恢复 {scale}%。"));
+        if SESSION_FSR1.get() {
+            ui.label("仅本次启用 FSR 1。点击上方画面处理选项可保存选择。");
+        }
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("内部渲染比例");
+            for pct in [75, 100, 150, 200] {
+                if ui.selectable_label(pct == scale, format!("{pct}%")).clicked() {
+                    let _ = events.send_event(RuffleEvent::AolaRenderScale(pct));
+                }
+            }
+        });
+    }
 }
 
 pub fn show_super_res_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
@@ -856,8 +948,47 @@ pub fn apply_scale(window: &Window, scale: u16, menu_height: f64) -> Option<Phys
 }
 
 #[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn temporary_fsr_preserves_each_saved_filter_and_scale() {
+        PREFS_LOADED.set(true); // Never load or write the player's profile in this test.
+        for mode in 0..FSR1_MODE {
+            SUPER_RES_MODE.set(mode);
+            for scale in [75, 100, 150, 200] {
+                RENDER_SCALE.set(scale);
+                SESSION_FSR1.set(true);
+                assert_eq!(super_res_mode(), FSR1_MODE);
+                assert_eq!(configured_render_scale(1440, 840), 2.0 / 3.0);
+                assert_eq!(configured_render_scale(8192, 4608), 0.5);
+                SESSION_FSR1.set(false);
+                assert_eq!(super_res_mode(), mode);
+                assert_eq!(configured_render_scale(1440, 840), f64::from(scale) / 100.0);
+            }
+        }
+        SUPER_RES_MODE.set(FSR1_MODE);
+        assert_eq!(configured_render_scale(1440, 840), 2.0 / 3.0);
+    }
+}
+
+#[cfg(test)]
 mod render_fps_tests {
     use super::*;
+
+    #[test]
+    fn monitor_query_is_shared_until_expiry_or_a_window_change() {
+        invalidate_refresh_rate();
+        let t = Instant::now();
+        let fps = effective_render_fps(120, true, true, 0, || cached_refresh(t, || Some(60_000)));
+        assert_eq!(fps, 60);
+        assert_eq!(cached_refresh(t + Duration::from_millis(999), || panic!()), Some(60_000));
+        assert_eq!(cached_refresh(t + Duration::from_secs(1), || Some(100_000)), Some(100_000));
+        invalidate_refresh_rate();
+        assert_eq!(cached_refresh(t + Duration::from_secs(1), || None), None);
+        assert_eq!(cached_refresh(t + Duration::from_secs(1), || panic!()), None);
+        invalidate_refresh_rate();
+    }
 
     fn check_profile(target: u16, vsync: bool, focused: bool, cap: u16) {
         let eager = |hz: u16| {

@@ -35,8 +35,13 @@ fn start(path: Option<PathBuf>) {
     REPORT.with_borrow_mut(|s| *s = None);
 }
 
-pub fn metadata() {
+pub fn reset_live() {
     LAST_PRESENT.set(None);
+    crate::present_stats::reset();
+}
+
+pub fn metadata() {
+    reset_live();
     if let Some(path) = std::env::var_os("AOLA_BENCH_OUTPUT") {
         start(Some(path.into()));
     }
@@ -160,8 +165,7 @@ pub fn sample_controls(ui: &mut egui::Ui, in_menu: bool) {
     });
 }
 
-pub fn presented(window: &Window) {
-    let now = Instant::now();
+pub fn presented(window: &Window, now: Instant) {
     if let Some(prev) = LAST_PRESENT.replace(Some(now)) {
         ruffle_core::aola_telemetry::record_frame_interval_us(
             now.saturating_duration_since(prev).as_micros() as u64,
