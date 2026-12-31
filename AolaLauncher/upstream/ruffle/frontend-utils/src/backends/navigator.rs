@@ -385,8 +385,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         None
                     };
                     if let Some(swf_cache_key) = h5_pre_cache_key
-                        && let Some(cached_swf) =
-                            ruffle_core::aola_h5_pet::disk_cache_get(&swf_cache_key)
+                        && let Some(cached_swf) = read_asset_cache(
+                            swf_cache_key,
+                            ruffle_core::aola_h5_pet::disk_cache_get,
+                        ).await
                     {
                         let response: Box<dyn SuccessResponse> = Box::new(Response {
                             url: url_str.to_string(),
@@ -417,8 +419,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                                 && url_str.contains("/baricons/")));
                     if !is_h5_upgraded && !has_local_visual
                         && ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(url_str)
-                        && let Some(cached_bytes) =
-                            ruffle_core::aola_h5_pet::static_cache_get(url_str)
+                        && let Some(cached_bytes) = read_asset_cache(
+                            url_str.to_owned(),
+                            ruffle_core::aola_h5_pet::static_cache_get,
+                        ).await
                     {
                         if url_str.starts_with("https://aola.100bt.com/play/config")
                             && url_str.contains(".xml")
@@ -591,7 +595,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                     let swf_cache_key =
                         ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_pfi", &cache_identity);
                     if local_icon.is_none()
-                        && let Some(cached_swf) = ruffle_core::aola_h5_pet::disk_cache_get(&swf_cache_key)
+                        && let Some(cached_swf) = read_asset_cache(
+                            swf_cache_key.clone(),
+                            ruffle_core::aola_h5_pet::disk_cache_get,
+                        ).await
                     {
                         let response: Box<dyn SuccessResponse> = Box::new(Response {
                             url,
@@ -649,12 +656,10 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                             effective_half,
                             face_png.as_deref(),
                         ) {
-                            Some(upgraded) => {
-                                if !has_local_icon {
-                                    ruffle_core::aola_h5_pet::disk_cache_put(&swf_cache_key, &upgraded);
-                                }
-                                upgraded
+                            Some(upgraded) if !has_local_icon => {
+                                cache_upgraded_swf(swf_cache_key, upgraded).await
                             }
+                            Some(upgraded) => upgraded,
                             None => orig.to_vec(),
                         };
                         Ok::<Vec<u8>, reqwest::Error>(final_bytes)
@@ -717,10 +722,12 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         url: url.clone(),
                         error: Error::FetchError(e.to_string()),
                     })?;
-                    if can_cache_swf {
+                    let final_bytes = if can_cache_swf {
                         let k = ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_pi", &url);
-                        ruffle_core::aola_h5_pet::disk_cache_put(&k, &final_bytes);
-                    }
+                        cache_upgraded_swf(k, final_bytes).await
+                    } else {
+                        final_bytes
+                    };
                     let response: Box<dyn SuccessResponse> = Box::new(Response {
                         url,
                         response_body: ResponseBody::File(Ok(final_bytes)),
@@ -797,10 +804,12 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         url: url.clone(),
                         error: Error::FetchError(e.to_string()),
                     })?;
-                    if can_cache_bg {
+                    let final_bytes = if can_cache_bg {
                         let k = ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_bg", &url);
-                        ruffle_core::aola_h5_pet::disk_cache_put(&k, &final_bytes);
-                    }
+                        cache_upgraded_swf(k, final_bytes).await
+                    } else {
+                        final_bytes
+                    };
                     let response: Box<dyn SuccessResponse> = Box::new(Response {
                         url,
                         response_body: ResponseBody::File(Ok(final_bytes)),
@@ -889,10 +898,12 @@ impl<F: FutureSpawner<Error> + 'static, I: NavigatorInterface> NavigatorBackend
                         url: url.clone(),
                         error: Error::FetchError(e.to_string()),
                     })?;
-                    if ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(&url) {
+                    let final_bytes = if ruffle_core::aola_h5_pet::is_cacheable_static_asset_url(&url) {
                         let k = ruffle_core::aola_h5_pet::disk_cache_key_for_url("swf_bar", &url);
-                        ruffle_core::aola_h5_pet::disk_cache_put(&k, &final_bytes);
-                    }
+                        cache_upgraded_swf(k, final_bytes).await
+                    } else {
+                        final_bytes
+                    };
                     let response: Box<dyn SuccessResponse> = Box::new(Response {
                         url,
                         response_body: ResponseBody::File(Ok(final_bytes)),
@@ -1269,6 +1280,38 @@ where
         .expect("Oneshot should succeed")
 }
 
+// Navigator futures run on the window event loop. Queue a burst of portrait
+// requests before spawning blocking work, not on the UI thread or in new threads.
+async fn asset_cache_io<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = SLOTS.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        // A dropped player can cancel the waiting future but not a running disk operation.
+        let _permit = permit;
+        work()
+    })
+    .await
+    .ok()
+}
+
+async fn read_asset_cache(
+    key: String,
+    read: fn(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    asset_cache_io(move || read(&key)).await.flatten()
+}
+
+async fn cache_upgraded_swf(key: String, bytes: Vec<u8>) -> Vec<u8> {
+    // Keep the response available even if the cache worker fails. Only the Arc
+    // is cloned, not the poster. Finish writing before returning a cacheable SWF.
+    let response = Arc::new(bytes);
+    let data = Arc::clone(&response);
+    let _ = asset_cache_io(move || ruffle_core::aola_h5_pet::disk_cache_put(&key, &data)).await;
+    Arc::unwrap_or_clone(response)
+}
+
 async fn load_mod_face(
     client: reqwest::Client,
     id: String,
@@ -1631,6 +1674,17 @@ mod tests {
     use crate::content::ContentDescriptor;
 
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn asset_reads_yield_to_the_window_thread_and_preserve_cache_misses() {
+        let caller = std::thread::current().id();
+        let worker = asset_cache_io(|| std::thread::current().id()).await;
+        assert!(worker.is_some_and(|thread| thread != caller));
+
+        let hit = read_asset_cache("portrait".to_owned(), |key| Some(key.as_bytes().to_vec())).await;
+        assert_eq!(hit, Some(b"portrait".to_vec()));
+        assert!(read_asset_cache("missing".to_owned(), |_| None).await.is_none());
+    }
 
     impl NavigatorInterface for () {
         fn navigate_to_website(&self, _url: Url) {}

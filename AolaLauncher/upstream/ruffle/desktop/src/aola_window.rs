@@ -875,11 +875,10 @@ pub fn show_speed_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) 
     }
     if ui
         .button("释放内存")
-        .on_hover_text("立即回收闲置缓存与贴图并执行工作集换页")
+        .on_hover_text("回收闲置缓存与贴图，保留当前画面使用的内存页")
         .clicked()
     {
         crate::aola_memory_governor::request_manual_reclaim();
-        crate::aola_memory_governor::request_manual_ws_trim();
     }
 }
 

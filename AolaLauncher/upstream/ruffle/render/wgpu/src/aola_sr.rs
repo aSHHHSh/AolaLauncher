@@ -224,7 +224,7 @@ fn get_pipeline(device: &wgpu::Device) -> &'static SrRenderPipeline {
 /// Requires zero storage textures, zero subprocesses, zero CPU readback.
 pub(crate) fn try_upscale_2x(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
     src_texture: &wgpu::Texture,
     width: u32,
     height: u32,
@@ -261,9 +261,8 @@ pub(crate) fn try_upscale_2x(
         }],
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("Aola SR 2x Render Encoder"),
-    });
+    // The first draw that samples this texture is recorded after this pass.
+    // The caller bounds the batch size even when many icons arrive together.
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Aola SR 2x Render Pass"),
@@ -285,7 +284,6 @@ pub(crate) fn try_upscale_2x(
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
-    queue.submit([encoder.finish()]);
     Some(dst_texture)
 }
 

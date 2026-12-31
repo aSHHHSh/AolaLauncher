@@ -1,15 +1,10 @@
 //! Adaptive memory governor and Windows working-set policy.
 //!
-//! Replaces fixed-threshold / fixed-interval sweeps and periodic foreground working-set
-//! trimming with a hysteresis state machine:
-//! - `Normal` / `LowYieldBackoff`: idle maintenance with exponential backoff (120s -> 480s)
-//!   when consecutive cycles yield little reclaim; deferred during active battle or recent
-//!   scene transitions.
-//! - `Pressure` / `Emergency`: entered using process private commit AND OS-wide memory load
-//!   (`GlobalMemoryStatusEx`), with hysteresis bands to prevent rapid oscillation.
-//! - `K32EmptyWorkingSet`: NEVER called periodically during active foreground play; only
-//!   invoked asynchronously when minimized for >= 60s, under genuine OS-wide memory pressure,
-//!   or when the user explicitly requests manual trim.
+//! A large private commit can be stable while several GiB of RAM remain free.
+//! Use it for routine pressure maintenance, not as a signal to repeatedly
+//! finish the entire arena and evict scripts on the window thread.
+//! Keep emergency work for system pressure, and trim hot pages only as a last
+//! resort. Normal collection and incremental GPU sweeps continue during play.
 
 use crate::player::PlayerController;
 use std::cell::RefCell;
@@ -26,21 +21,29 @@ const SCENE_SWITCH_GRACE_MS: u64 = 10_000;
 // Hysteresis thresholds (in MB of private commit / % OS memory load)
 const PRESSURE_ENTER_PM_MB: u64 = 3800;
 const PRESSURE_EXIT_PM_MB: u64 = 3400;
-const EMERGENCY_ENTER_PM_MB: u64 = 5400;
-const EMERGENCY_EXIT_PM_MB: u64 = 4800;
 
 const OS_PRESSURE_ENTER_LOAD: u32 = 82;
 const OS_PRESSURE_EXIT_LOAD: u32 = 75;
 const OS_EMERGENCY_ENTER_LOAD: u32 = 90;
-const OS_EMERGENCY_EXIT_LOAD: u32 = 84;
+const COMMIT_RESERVE_MB: u64 = 1024;
 const OS_EMERGENCY_AVAIL_MB: u64 = 1024;
 
 // Do not page out the active scene on a map change or battle exit.
 const MINIMIZED_TRIM_DELAY: Duration = Duration::from_secs(60);
 const MINIMIZED_TRIM_COOLDOWN: Duration = Duration::from_secs(300);
-const OS_PRESSURE_TRIM_LOAD: u32 = 88;
-const OS_PRESSURE_TRIM_AVAIL_MB: u64 = 1536;
+const OS_PRESSURE_TRIM_LOAD: u32 = 95;
+const OS_PRESSURE_TRIM_AVAIL_MB: u64 = 1024;
+const INPUT_GRACE: Duration = Duration::from_secs(2);
+const MAX_INPUT_DEFERRAL: Duration = Duration::from_secs(10);
 const OS_PRESSURE_TRIM_COOLDOWN: Duration = Duration::from_secs(120);
+
+thread_local! {
+    static LAST_INTERACTION: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn note_interaction() {
+    LAST_INTERACTION.set(Some(Instant::now()));
+}
 
 static WINDOW_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static SMART_WS_TRIM_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -79,6 +82,7 @@ struct GovernorRuntime {
     state: GovernorState,
     last_check: Option<Instant>,
     last_reclaim: Option<Instant>,
+    deferred_since: Option<Instant>,
     minimized_since: Option<Instant>,
     last_ws_trim: Option<Instant>,
     low_yield_streak: u32,
@@ -90,6 +94,7 @@ impl Default for GovernorRuntime {
             state: GovernorState::Normal,
             last_check: None,
             last_reclaim: None,
+            deferred_since: None,
             minimized_since: None,
             last_ws_trim: None,
             low_yield_streak: 0,
@@ -181,13 +186,17 @@ mod win_mem {
         }
     }
 
-    /// Returns `(memory_load_percent, avail_phys_mb)`.
-    pub fn system_memory_pressure() -> Option<(u32, u64)> {
+    /// Physical load, free physical MiB and available process commit in MiB.
+    pub fn system_memory_pressure() -> Option<(u32, u64, u64)> {
         let mut status: MemoryStatusEx = unsafe { zeroed() };
         status.dw_length = size_of::<MemoryStatusEx>() as u32;
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
         if ok != 0 {
-            Some((status.dw_memory_load, status.ull_avail_phys / (1024 * 1024)))
+            Some((
+                status.dw_memory_load,
+                status.ull_avail_phys / (1024 * 1024),
+                status.ull_avail_page_file / (1024 * 1024),
+            ))
         } else {
             None
         }
@@ -206,19 +215,18 @@ fn next_state_with_hysteresis(
     pm_mb: u64,
     os_load: u32,
     os_avail_mb: u64,
+    commit_avail_mb: u64,
     low_yield_streak: u32,
 ) -> GovernorState {
-    let enter_emergency = pm_mb >= EMERGENCY_ENTER_PM_MB
-        || os_load >= OS_EMERGENCY_ENTER_LOAD
-        || (os_avail_mb > 0 && os_avail_mb <= OS_EMERGENCY_AVAIL_MB);
-    let stay_emergency = prev == GovernorState::Emergency
-        && (pm_mb > EMERGENCY_EXIT_PM_MB || os_load > OS_EMERGENCY_EXIT_LOAD);
-    if enter_emergency || stay_emergency {
+    if os_load >= OS_EMERGENCY_ENTER_LOAD
+        || os_avail_mb <= OS_EMERGENCY_AVAIL_MB
+        || commit_avail_mb <= COMMIT_RESERVE_MB
+    {
         return GovernorState::Emergency;
     }
 
     let enter_pressure = pm_mb >= PRESSURE_ENTER_PM_MB || os_load >= OS_PRESSURE_ENTER_LOAD;
-    let stay_pressure = prev == GovernorState::Pressure
+    let stay_pressure = matches!(prev, GovernorState::Pressure | GovernorState::Emergency)
         && (pm_mb > PRESSURE_EXIT_PM_MB || os_load > OS_PRESSURE_EXIT_LOAD);
     if enter_pressure || stay_pressure {
         return GovernorState::Pressure;
@@ -229,6 +237,10 @@ fn next_state_with_hysteresis(
     } else {
         GovernorState::Normal
     }
+}
+
+fn defer_for_input(idle: Option<Duration>, pending: Duration) -> bool {
+    idle.is_some_and(|d| d < INPUT_GRACE) && pending < MAX_INPUT_DEFERRAL
 }
 
 fn auto_trim_due(
@@ -246,6 +258,28 @@ fn auto_trim_due(
 #[cfg(test)]
 mod working_set_tests {
     use super::*;
+
+    #[test]
+    fn stable_private_commit_does_not_restart_emergency_gc() {
+        use GovernorState::*;
+        let state = |prev, pm, load, free, commit| {
+            next_state_with_hysteresis(prev, pm, load, free, commit, 0)
+        };
+        assert_eq!(state(Normal, 7646, 90, 3001, 4096), Emergency);
+        assert_eq!(state(Emergency, 7768, 75, 7852, 4096), Pressure);
+        assert_eq!(state(Pressure, 9728, 83, 5059, 4096), Pressure);
+        assert_eq!(state(Pressure, 9728, 83, 5059, 512), Emergency);
+        assert_eq!(state(Normal, 2000, 80, 800, 4096), Emergency);
+        assert_eq!(state(Pressure, 3200, 70, 6000, 4096), Normal);
+    }
+
+    #[test]
+    fn interaction_guard_is_bounded() {
+        assert!(defer_for_input(Some(Duration::ZERO), Duration::ZERO));
+        assert!(!defer_for_input(None, Duration::ZERO));
+        assert!(!defer_for_input(Some(INPUT_GRACE), Duration::ZERO));
+        assert!(!defer_for_input(Some(Duration::ZERO), MAX_INPUT_DEFERRAL));
+    }
 
     #[test]
     fn normal_foreground_never_forces_out_active_pages() {
@@ -312,9 +346,10 @@ pub fn tick(player_controller: &PlayerController) {
     let mem_before: Option<(u64, u64, u64)> = None;
 
     #[cfg(windows)]
-    let (os_load, os_avail_mb) = win_mem::system_memory_pressure().unwrap_or((0, u64::MAX));
+    let (os_load, os_avail_mb, commit_avail_mb) =
+        win_mem::system_memory_pressure().unwrap_or((0, u64::MAX, u64::MAX));
     #[cfg(not(windows))]
-    let (os_load, os_avail_mb) = (0u32, u64::MAX);
+    let (os_load, os_avail_mb, commit_avail_mb) = (0u32, u64::MAX, u64::MAX);
 
     let (ws_before, pm_before, page_faults) = mem_before.unwrap_or((0, 0, 0));
     ruffle_core::aola_telemetry::update_process_memory(pm_before, ws_before, page_faults);
@@ -329,7 +364,7 @@ pub fn tick(player_controller: &PlayerController) {
     #[cfg(windows)]
     let trimmed_ws = RUNTIME.with_borrow_mut(|rt| {
         let pressure = os_load >= OS_PRESSURE_TRIM_LOAD
-            || (os_avail_mb > 0 && os_avail_mb <= OS_PRESSURE_TRIM_AVAIL_MB);
+            || os_avail_mb <= OS_PRESSURE_TRIM_AVAIL_MB;
         let minimized_for = rt.minimized_since.map(|t| now.saturating_duration_since(t));
         let since_trim = rt.last_ws_trim.map(|t| now.saturating_duration_since(t));
         if !auto_trim_due(is_smart_ws_trim_enabled(), minimized_for, pressure, since_trim) {
@@ -356,6 +391,7 @@ pub fn tick(player_controller: &PlayerController) {
             pm_before_mb,
             os_load,
             os_avail_mb,
+            commit_avail_mb,
             rt.low_yield_streak,
         );
         let interval = match rt.state {
@@ -371,6 +407,15 @@ pub fn tick(player_controller: &PlayerController) {
             || rt
                 .last_reclaim
                 .is_none_or(|prev| now.duration_since(prev) >= interval);
+        if !is_due {
+            rt.deferred_since = None;
+        } else if !manual_reclaim && rt.state != GovernorState::Emergency {
+            let idle = LAST_INTERACTION.get().map(|t| now.saturating_duration_since(t));
+            let pending = now.duration_since(*rt.deferred_since.get_or_insert(now));
+            if defer_for_input(idle, pending) {
+                return (rt.state, false);
+            }
+        }
         (rt.state, is_due)
     });
 
@@ -421,7 +466,9 @@ pub fn tick(player_controller: &PlayerController) {
     if aggressive || manual_reclaim {
         purge_allocator();
     }
-    let reclaim_us = reclaim_start.elapsed().as_micros() as u64;
+    let elapsed = reclaim_start.elapsed();
+    crate::perf::record_phase(crate::perf::Phase::Reclaim, elapsed);
+    let reclaim_us = elapsed.as_micros() as u64;
 
     #[cfg(windows)]
     let mem_after = win_mem::process_memory_info();
@@ -437,6 +484,7 @@ pub fn tick(player_controller: &PlayerController) {
 
     RUNTIME.with_borrow_mut(|rt| {
         rt.last_reclaim = Some(now);
+        rt.deferred_since = None;
         if evicted_meshes + evicted_bitmaps + evicted_verified == 0 && pm_reclaimed_mb < 32 {
             rt.low_yield_streak = rt.low_yield_streak.saturating_add(1).min(8);
         } else {
@@ -453,6 +501,8 @@ pub fn tick(player_controller: &PlayerController) {
         trimmed_ws,
         os_load,
         os_avail_mb,
+        commit_avail_mb,
+        manual_reclaim,
         pm_before_mb,
         pm_after_mb,
         ws_before_mb,

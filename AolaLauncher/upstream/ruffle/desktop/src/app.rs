@@ -240,9 +240,6 @@ impl MainWindow {
             return;
         }
 
-<<<<<<< HEAD
-        if self.gui.handle_event(&event) {
-=======
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
             | WindowEvent::Focused(true) | WindowEvent::Resized(_)) {
             crate::aola_window::invalidate_refresh_rate();
@@ -256,7 +253,6 @@ impl MainWindow {
             && self.focused && self.last_logic_tick.is_some()
             && crate::aola_window::target_fps() > 0;
         if self.gui.handle_main_event(&event, defer_cursor.then_some(&mut self.cursor_repaint_pending)) {
->>>>>>> d01317b38201fdd6b0c0cf8b6f6a3c6fb50d9c87
             // Event consumed by GUI.
             return;
         }
@@ -722,7 +718,18 @@ impl MainWindow {
         // position before e.g. a click.
         self.flush_mouse_move();
         let is_mouse_up = matches!(event, PlayerEvent::MouseUp { .. });
+        let timed = matches!(
+            event,
+            PlayerEvent::MouseDown { .. }
+                | PlayerEvent::MouseUp { .. }
+                | PlayerEvent::MouseWheel { .. }
+        );
+        let start = timed.then(Instant::now);
         let handled = self.player.handle_event(event);
+        if let Some(start) = start {
+            crate::aola_memory_governor::note_interaction();
+            crate::perf::record_phase(crate::perf::Phase::Input, start.elapsed());
+        }
         if is_mouse_up {
             self.sync_ime_cursor_area();
         }
@@ -954,7 +961,11 @@ impl ApplicationHandler<RuffleEvent> for App {
         enter_runtime!(self);
 
         match (&mut self.main_window, event) {
-            (Some(main_window), RuffleEvent::TaskPoll(task)) => main_window.player.poll(task),
+            (Some(main_window), RuffleEvent::TaskPoll(task)) => {
+                let start = Instant::now();
+                main_window.player.poll(task);
+                crate::perf::record_phase(crate::perf::Phase::Task, start.elapsed());
+            }
 
             (Some(main_window), RuffleEvent::OnMetadata(swf_header)) => {
                 crate::perf::metadata();
@@ -1301,7 +1312,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             }
             ruffle_render_wgpu::aola_sr::set_in_battle(ruffle_core::aola_telemetry::is_in_battle());
             crate::aola_bgm::tick(&main_window.player, self.previous_volume);
-crate::aola_memory_governor::tick(&main_window.player);
+            crate::aola_memory_governor::tick(&main_window.player);
             main_window.about_to_wait(self.gilrs.as_mut());
 
             // The event loop is finished; let's find out how long we need to wait for.

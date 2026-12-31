@@ -7,6 +7,13 @@ use winit::window::Window;
 const WARMUP: Duration = Duration::from_secs(2);
 const MEASURE: Duration = Duration::from_secs(15);
 
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Input,
+    Task,
+    Reclaim,
+}
+
 #[derive(Default)]
 struct Sample {
     path: Option<PathBuf>,
@@ -15,6 +22,9 @@ struct Sample {
     last: Option<Instant>,
     intervals_us: Vec<u64>,
     max_private: u64,
+    max_input: Duration,
+    max_task: Duration,
+    max_reclaim: Duration,
     last_memory_sample: Option<Instant>,
 }
 
@@ -67,7 +77,28 @@ pub fn display_snapshot() -> ruffle_core::aola_telemetry::TelemetrySnapshot {
     })
 }
 
+// Track only elapsed time. No input, asset names or task payloads are stored.
+pub fn record_phase(phase: Phase, elapsed: Duration) {
+    SAMPLE.with_borrow_mut(|state| {
+        if let Some(sample) = state {
+            sample.record_phase(phase, elapsed);
+        }
+    });
+}
+
 impl Sample {
+    fn record_phase(&mut self, phase: Phase, elapsed: Duration) {
+        if self.last.is_none() {
+            return; // The first post-warmup presentation anchors the interval data.
+        }
+        let peak = match phase {
+            Phase::Input => &mut self.max_input,
+            Phase::Task => &mut self.max_task,
+            Phase::Reclaim => &mut self.max_reclaim,
+        };
+        *peak = (*peak).max(elapsed);
+    }
+
     // Only main-window presents enter this clock. The first frame after warmup
     // anchors the measured intervals, so no warmup time enters the percentiles.
     fn observe(&mut self, now: Instant, private_bytes: impl FnOnce() -> u64) -> bool {
@@ -110,14 +141,17 @@ impl Sample {
             format!("{:.1} MiB", self.max_private as f64 / 1_048_576.0)
         };
         format!(
-            "主窗口  {:.1} FPS  ·  {:.1} 秒\n帧间隔  P95 {:.1} ms  /  P99 {:.1} ms\n≥50 ms  {} 次  ·  ≥100 ms  {} 次\n私有内存采样最大值  {}",
+            "主窗口  {:.1} FPS  ·  {:.1} 秒\n帧间隔  P95 {:.1} ms  /  P99 {:.1} ms\n≥50 ms  {} 次  ·  ≥100 ms  {} 次\n私有内存采样最大值  {}\n单次耗时峰值  输入 {:.1} ms  ·  异步回调 {:.1} ms  ·  内存维护 {:.1} ms",
             n as f64 * 1_000_000.0 / elapsed as f64,
             elapsed as f64 / 1_000_000.0,
             ms(95),
             ms(99),
             count(50_000),
             count(100_000),
-            memory
+            memory,
+            self.max_input.as_secs_f64() * 1000.0,
+            self.max_task.as_secs_f64() * 1000.0,
+            self.max_reclaim.as_secs_f64() * 1000.0,
         )
     }
 }
@@ -191,6 +225,9 @@ pub fn presented(window: &Window, now: Instant) {
     let result = json!({"first_present_unix_us":sample.first_unix_us as u64,
         "player_pid":std::process::id(), "intervals_us":sample.intervals_us,
         "max_sampled_private_bytes":sample.max_private,
+        "max_input_us":sample.max_input.as_micros() as u64,
+        "max_task_us":sample.max_task.as_micros() as u64,
+        "max_reclaim_us":sample.max_reclaim.as_micros() as u64,
         "width":size.width, "height":size.height, "scale":window.scale_factor(), "monitor":monitor});
     let staged = path.with_extension("tmp");
     if let Err(err) =
@@ -217,6 +254,21 @@ mod sample_tests {
         assert_eq!(s.intervals_us, [16000, 16000]);
         assert!(s.observe(t + WARMUP + MEASURE, || 1 << 20));
         assert_eq!(s.max_private, 3 << 20);
+    }
+
+    #[test]
+    fn phase_peaks_ignore_warmup_and_stay_independent() {
+        let mut s = Sample::default();
+        let t = Instant::now();
+        s.observe(t, || 0);
+        s.record_phase(Phase::Reclaim, Duration::from_secs(1));
+        s.observe(t + WARMUP, || 0);
+        s.record_phase(Phase::Input, Duration::from_millis(35));
+        s.record_phase(Phase::Input, Duration::from_millis(2));
+        s.record_phase(Phase::Task, Duration::from_millis(5));
+        s.record_phase(Phase::Reclaim, Duration::from_millis(8));
+        s.observe(t + WARMUP + MEASURE, || 0);
+        assert!(s.report().contains("输入 35.0 ms  ·  异步回调 5.0 ms  ·  内存维护 8.0 ms"));
     }
 
     #[test]

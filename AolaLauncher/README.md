@@ -22,11 +22,8 @@
 
 构建产物输出到 `dist-release\`。构建前会调用 `desktop/install.ps1` 只读检查关键文件。缺失时，请从本仓库同一版本补齐提示列出的文件，保留其他本地改动。
 
-<<<<<<< HEAD
-=======
 [查看 05 版贴图复用、慢帧、内存和计时的离线对照记录](bench/Perf05.md)
 
->>>>>>> d01317b38201fdd6b0c0cf8b6f6a3c6fb50d9c87
 ## 维护源码
 
 - 播放器功能直接改在 `upstream/ruffle/`。命令行和桌面面板共用 `desktop/src/insight.rs` 和 `desktop/src/recording.rs`，这两个路径均相对于该播放器目录。运行 `cargo test --locked` 可检查快照解析、旧回放兼容性和 JSONL 字段限制。

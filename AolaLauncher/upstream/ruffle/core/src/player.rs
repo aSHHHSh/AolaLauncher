@@ -739,7 +739,9 @@ impl Player {
             arena.collection_phase(),
             gc_arena::arena::CollectionPhase::Sleeping
         ) {
-            arena.collect_debt();
+            // Keep the movie library finalization step used by normal updates.
+            // collect_debt() alone may sweep through the marked phase without it.
+            Self::collect_gc_debt(&mut arena);
         }
         let gc_after = arena.metrics().total_gc_count();
         let gc_us = gc_start.elapsed().as_micros() as u64;

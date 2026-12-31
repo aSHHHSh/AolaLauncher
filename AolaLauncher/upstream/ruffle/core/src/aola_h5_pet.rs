@@ -62,10 +62,65 @@ pub fn disk_cache_put(key: &str, bytes: &[u8]) {
     let Some(path) = disk_cache_path(key) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let _ = write_cache_entry(&path, bytes);
+}
+
+/// A second loader may already be reading the same versioned asset. Publish
+/// complete files only, including when two workers finish the same URL together.
+fn write_cache_entry(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::fs::{self, File};
+    use std::sync::atomic::AtomicUsize;
+    static SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".aola-cache-{}-{id}.tmp", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let _ = std::fs::write(path, bytes);
+    result
+}
+
+#[cfg(test)]
+mod cache_write_tests {
+    use super::write_cache_entry;
+    use std::fs;
+
+    #[test]
+    fn concurrent_cache_readers_only_see_whole_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "aola-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("test.swf");
+        write_cache_entry(&file, &[0; 65536]).unwrap();
+        std::thread::scope(|scope| {
+            for value in 1..=4 {
+                let path = &file;
+                scope.spawn(move || {
+                    let bytes = vec![value; 65536];
+                    for _ in 0..8 {
+                        // A sharing violation during replacement is a cache miss.
+                        let _ = write_cache_entry(path, &bytes);
+                        let data = fs::read(path).unwrap();
+                        assert_eq!(data.len(), bytes.len());
+                        assert!(data.iter().all(|v| *v == data[0]));
+                    }
+                });
+            }
+        });
+        write_cache_entry(&file, b"final").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"final");
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }
 
 /// Stable FNV-1a 64-bit disk cache filename for an upgraded SWF keyed by its versioned URL.
@@ -244,15 +299,8 @@ pub fn static_cache_put(url: &str, bytes: &[u8]) {
     let Some(path) = static_cache_path(url) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    // Atomic temp-file + rename so an unexpected exit never leaves a truncated SWF.
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
+    if write_cache_entry(&path, bytes).is_err() {
+        return;
     }
     // Run a one-time background LRU size-cap sweep per process (cap: 2 GB -> trim to 1.6 GB).
     static PRUNE_STARTED: std::sync::atomic::AtomicBool =

@@ -82,6 +82,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
+    sr_icons_since_sample: u64,
     profiler: GpuProfiler,
 }
 
@@ -280,6 +281,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
             chunk_buffers,
             active_frame,
+            sr_icons_since_sample: 0,
             profiler,
         })
     }
@@ -768,6 +770,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     tracing::info!(
                         target: "aola_mem_summary", kind = "render",
                         api = ?self.descriptors.backend,
+                        sr_icons = std::mem::take(&mut self.sr_icons_since_sample),
                         meshes = crate::GPU_STATS.mesh_count.load(ord),
                         mesh_mb = crate::GPU_STATS.mesh_buf_bytes.load(ord) / (1024 * 1024),
                         bitmap_tex = crate::GPU_STATS.bitmap_count.load(ord),
@@ -844,16 +847,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         );
 
         let sr_hd = if !crate::aola_sr::is_in_battle()
-            && crate::aola_sr::is_enabled()
-            && extent.width >= 24
-            && extent.height >= 24
-            && extent.width <= 128
-            && extent.height <= 128
+            && crate::aola_sr::is_eligible(extent.width, extent.height)
             && bitmap.data().chunks_exact(4).any(|px| px[3] > 0)
         {
             crate::aola_sr::try_upscale_2x(
                 &self.descriptors.device,
-                &self.descriptors.queue,
+                &mut self.active_frame.command_encoder,
                 &texture,
                 extent.width,
                 extent.height,
@@ -863,6 +862,15 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         };
         let tex_arc = Arc::new(Texture::with_kind(texture, crate::TextureKind::Bitmap));
         if let Some(hd_tex) = sr_hd {
+            // Only new textures are batched. update_texture retains its explicit
+            // flush before overwriting a texture that pending draws might read.
+            // Keep upload staging bounded during inventory bursts. A full
+            // offscreen-sized batch holds too many DX12 transfer allocations.
+            self.active_frame.draws_since_flush += 1;
+            if self.active_frame.draws_since_flush >= 8 {
+                self.active_frame.submit_direct(&self.descriptors);
+            }
+            self.sr_icons_since_sample += 1;
             tex_arc.install_sr_texture(hd_tex);
         }
         let handle = BitmapHandle(tex_arc);
