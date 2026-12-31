@@ -190,7 +190,17 @@ impl MovieViewRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+                | {
+                    #[cfg(windows)]
+                    if super::dlss::available() {
+                        wgpu::TextureUsages::COPY_SRC
+                    } else {
+                        wgpu::TextureUsages::empty()
+                    }
+                    #[cfg(not(windows))]
+                    wgpu::TextureUsages::empty()
+                },
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -275,6 +285,8 @@ pub struct MovieView {
     renderer: Arc<MovieViewRenderer>,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    #[cfg(windows)]
+    frame_number: std::cell::Cell<u64>,
     #[cfg(feature = "tracy_images")]
     tracy_frame_captures: crate::tracy::FrameCapturesHolder,
 }
@@ -294,6 +306,8 @@ impl MovieView {
             renderer,
             texture,
             bind_group,
+            #[cfg(windows)]
+            frame_number: std::cell::Cell::new(0),
             #[cfg(feature = "tracy_images")]
             tracy_frame_captures,
         }
@@ -336,20 +350,48 @@ impl MovieView {
         pass.draw(0..3, 0..1);
     }
 
+    #[cfg(windows)]
+    pub(super) fn dlss_source(&self) -> (&wgpu::Texture, u64) {
+        (&self.texture, self.frame_number.get())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn dlss_binding(&self, device: &wgpu::Device, output: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("DLSS SR final blit"),
+            layout: &self.renderer.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(output),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.renderer.sampler),
+                },
+            ],
+        })
+    }
+
     pub(super) fn render(
         &self,
         mode: u8,
         fsr: Option<&FsrTarget>,
+        dlss: Option<&wgpu::BindGroup>,
         render_pass: &mut wgpu::RenderPass<'static>,
     ) {
         // RCAS reads the EASU result at 1:1 in movie coordinates. The shared
         // final pass also handles the menu offset and sRGB surface conversion.
-        let (index, binding) = match fsr {
-            Some(target) => (1, &target.binding),
+        let (index, binding) = match (dlss, fsr) {
+            // DLSS output is already at presentation size. Only the explicit
+            // fullscreen clarity preset requests a single final RCAS pass.
+            (Some(output), _) => (usize::from(crate::aola_window::fullscreen_sharpening()), output),
+            (_, Some(target)) => (1, &target.binding),
             // Standalone Ruffle keeps a full-size viewport, even if the launcher
             // profile has FSR enabled. Preserve its original RCAS-only path.
-            None if mode == crate::aola_window::FSR1_MODE => (1, &self.bind_group),
-            None => (usize::from(mode).min(3), &self.bind_group),
+            _ if mode == crate::aola_window::FSR1_MODE => (1, &self.bind_group),
+            _ if mode <= 3 => (usize::from(mode), &self.bind_group),
+            _ => (0, &self.bind_group),
         };
         render_pass.set_pipeline(&self.renderer.pipelines[index]);
         render_pass.set_bind_group(0, binding, &[]);
@@ -397,6 +439,8 @@ impl RenderTarget for MovieView {
         command_buffers: I,
         _frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
+        #[cfg(windows)]
+        self.frame_number.set(self.frame_number.get().wrapping_add(1));
         queue.submit(command_buffers)
     }
 }

@@ -4,6 +4,19 @@
 然后因为我可能会在该仓库内加入很多我觉得算是优化的代码或者我觉得方便的功能，我担心影响原作者的仓库所以单独开了新的仓，如果影响到原作者的权益可以联系我删除仓库。再次感谢原作者对社区做出的贡献。
 也提前向可能被我这个操作影响到的原作者道歉，如果影响到了请联系我进行删除仓库，邮箱：2195227508@qq.com 
 注：我可以保证不会以该项目收取任何费用 不会阉割功能来出 付费版本 不会以此盈利
+
+## Windows 社区版 v1.0.0
+
+**[下载星启 ASH 优化版 · Windows x64 单文件 EXE](https://github.com/aSHHHSh/AolaLauncher/releases/download/v1.0.0/AolaLauncher-ASH-v1.0.0-win-x64.exe)**　[版本说明和 SHA-256](https://github.com/aSHHHSh/AolaLauncher/releases/tag/v1.0.0)
+
+这是本仓库的首次公开发布，基于第 11 次 Windows 迭代。仅供社区学习交流，永久免费，不推出付费版，不盈利。请从本仓库 Releases 下载，核对校验值。程序未做代码签名。
+
+下载后双击，首次启动时会在 `%LOCALAPPDATA%\AolaLauncherDev\Runtime` 准备并校验组件，无需手动解压。需要 64 位 Windows、.NET Framework 4.8 和 WebView2 运行时。游戏由使用者本人登录。
+
+- **F1** 打开控制面板。按 **F11** 或 **Alt + Enter** 切换全屏。默认使用当前桌面分辨率及 RCAS 锐化，退出后恢复窗口设置。原始素材清晰度、显示比例和显卡能力会影响实际效果。
+- 保留原生、FSR 1、Anime4K 和高刷新率选项。公开版不包含 NVIDIA SDK 或 DLSS 运行库。仓库提供自行编写的[可选接入源码和本机实验说明](AolaLauncher/desktop/dlss/README.md)。
+- 改善背包和切换亚比时的回收调度，修复部分骨骼动画部件提前消失，异常高清战斗图集会回退到游戏原图。实际表现受游戏内容和设备环境影响。
+
 ## 感谢
 
 感谢 **以墨之名**，感谢 **晚安**，感谢 **村村**。你们分享的开荒攻略帮我少走了很多弯路。我也想用自己会做的事，帮下一位小奥拉顺利出发。
@@ -186,6 +199,18 @@ cd AolaLauncher
 ```
 
 产物输出到 `AolaLauncher/dist-release`（包含 `xingqi-launcher.exe`、`ruffle_desktop.exe`、`xingqi-workshop.exe`、`aola-login.exe` 与 WebView2 依赖）。
+
+### 构建 Windows 单文件社区版
+
+首次发布使用 PowerShell 7.2 及以上、Windows x64 GNU 工具链及仓库本地 `.tools/cargo`。生成声明时需要同一工具链的 Rust 标准库版权文件、离线依赖和构建时使用的 WebView2 NuGet 缓存。以下命令在 `AolaLauncher/` 下执行。
+
+```powershell
+.\build.ps1 -Profile release -Community -OutputDirectory target/community/bin
+.\scripts\Build-SingleExe.ps1
+.\target\community\download\AolaLauncher-ASH-v1.0.0-win-x64.exe --verify
+```
+
+只发布 `target/community/download/` 下的 EXE。启动参数 `--verify` 校验程序文件，`--workshop` 打开工坊，`--dx12-60` 和 `--dx12-60-fsr1` 供单次对照。使用 `play 文件.swf` 或 `replay 文件.json` 时支持相对路径。许可与第三方声明随程序一起解包。
 
 构建会先只读检查整合版源码，缺失关键文件时停止并列出路径。命令行和桌面面板共用快照解析和录制格式。有关源码维护、回放测试和对比官方基线的步骤，见[桌面版说明](AolaLauncher/README.md#维护源码)。
 

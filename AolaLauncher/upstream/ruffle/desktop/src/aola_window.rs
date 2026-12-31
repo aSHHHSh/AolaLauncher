@@ -62,8 +62,22 @@ pub const SPEED_PRESETS: [(u16, &str); 7] = [
     (400, "4.0x"),
 ];
 
-/// Keep IDs 0–3 compatible with existing profiles. Only FSR 1 changes the source size.
+/// Modes 0–4 are the complete on-disk format. DLSS never enters SUPER_RES_MODE.
 pub const FSR1_MODE: u8 = 4;
+#[cfg(windows)]
+pub const DLSS_MODE: u8 = 5;
+#[cfg(windows)]
+const RCAS_MODE: u8 = 1;
+
+/// Override only the final movie viewport. Never replace the windowed filter,
+/// scale or the temporary FSR / DLSS selection when entering fullscreen.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FullscreenClarity {
+    Follow,
+    Native,
+    Dlss,
+}
 pub const SUPER_RES_PRESETS: [(u8, &str, &str); 5] = [
     (0, "关闭", "超分 关"),
     (1, "RCAS 锐化", "RCAS 锐化"),
@@ -71,6 +85,34 @@ pub const SUPER_RES_PRESETS: [(u8, &str, &str); 5] = [
     (3, "Anime4K 强力", "超分 Anime4K+"),
     (FSR1_MODE, "FSR 1 质量 (1.5×)", "FSR 1 质量"),
 ];
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct DlssSession {
+    selected: bool,
+    fallback_mode: Option<u8>,
+    fallback_scale: Option<u16>,
+}
+
+#[cfg(windows)]
+impl DlssSession {
+    fn effective(self, saved: u8, available: impl FnOnce() -> bool) -> u8 {
+        if self.selected && available() {
+            DLSS_MODE
+        } else {
+            self.fallback_mode.unwrap_or(saved)
+        }
+    }
+
+    fn select(&mut self, mode: u8, available: impl FnOnce() -> bool) {
+        if mode <= FSR1_MODE {
+            self.selected = false;
+            self.fallback_mode = Some(mode);
+        } else if mode == DLSS_MODE && available() {
+            self.selected = true;
+        }
+    }
+}
 
 thread_local! {
     static MOVIE_SIZE: Cell<(f64, f64)> = const { Cell::new((BASE_WIDTH as f64, BASE_HEIGHT as f64)) };
@@ -80,6 +122,13 @@ thread_local! {
     static SUPER_RES_MODE: Cell<u8> = const { Cell::new(1) };
     // Test entries override only this session. save_prefs always writes the saved choices.
     static SESSION_FSR1: Cell<bool> = const { Cell::new(false) };
+    #[cfg(windows)]
+    static FULLSCREEN_SIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    static FULLSCREEN_NATIVE: Cell<bool> = const { Cell::new(true) };
+    #[cfg(windows)]
+    static SESSION_CLARITY: Cell<Option<FullscreenClarity>> = const { Cell::new(None) };
+    #[cfg(windows)]
+    static SESSION_DLSS: Cell<Option<DlssSession>> = const { Cell::new(None) };
     static SESSION_FPS: Cell<Option<u16>> = const { Cell::new(None) };
     static TARGET_FPS: Cell<u16> = const { Cell::new(0) };
     static SPEED_PERCENT: Cell<u16> = const { Cell::new(100) };
@@ -103,6 +152,14 @@ pub fn init_prefs() {
     }
     PREFS_LOADED.set(true);
     SESSION_FSR1.set(std::env::var_os("XINGQI_SESSION_FSR1").is_some_and(|v| v == "1"));
+    #[cfg(windows)]
+    if std::env::var_os("XINGQI_SESSION_DLSS").is_some_and(|v| v == "1") {
+        SESSION_DLSS.set(Some(DlssSession {
+            selected: true,
+            fallback_mode: None,
+            fallback_scale: None,
+        }));
+    }
     if std::env::var_os("XINGQI_SESSION_FPS").is_some_and(|v| v == "60") {
         SESSION_FPS.set(Some(60));
     }
@@ -188,6 +245,11 @@ pub fn init_prefs() {
                     BG_FPS_CAP.set(v);
                 }
             }
+            "fullscreen_native" => match val {
+                "0" => FULLSCREEN_NATIVE.set(false),
+                "1" => FULLSCREEN_NATIVE.set(true),
+                _ => {}
+            },
             "perf_overlay" => {
                 if let Ok(v) = val.parse::<u8>() {
                     PERF_OVERLAY.set(v != 0);
@@ -219,7 +281,7 @@ fn save_prefs() {
     let vsync = if VSYNC_ENABLED.get() { 1 } else { 0 };
     let perf_ov = if PERF_OVERLAY.get() { 1 } else { 0 };
     let body = format!(
-        "fps={}\nspeed={}\nsuper_res={}\nrender_scale={}\nh5_pet_hd={}\nh5_act_icon={}\nai_sr={}\nmuted={}\nmotion_interp={}\nspine_high_fps={}\nvsync={}\nbg_fps={}\nperf_overlay={}\n",
+        "fps={}\nspeed={}\nsuper_res={}\nrender_scale={}\nh5_pet_hd={}\nh5_act_icon={}\nai_sr={}\nmuted={}\nmotion_interp={}\nspine_high_fps={}\nvsync={}\nbg_fps={}\nperf_overlay={}\nfullscreen_native={}\n",
         TARGET_FPS.get(),
         SPEED_PERCENT.get(),
         SUPER_RES_MODE.get(),
@@ -233,6 +295,7 @@ fn save_prefs() {
         vsync,
         BG_FPS_CAP.get(),
         perf_ov,
+        u8::from(FULLSCREEN_NATIVE.get()),
     );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -271,17 +334,104 @@ pub fn set_muted(muted: bool) {
     save_prefs();
 }
 
-pub fn super_res_mode() -> u8 {
+#[cfg(windows)]
+pub(crate) fn set_fullscreen_active(size: Option<(u32, u32)>) {
+    // GuiController only calls this for the main Windows launcher viewport.
+    let size = size.filter(|&(w, h)| w != 0 && h != 0);
+    if FULLSCREEN_SIZE.replace(size) != size {
+        log_fullscreen_mode();
+    }
+}
+
+#[cfg(windows)]
+fn log_fullscreen_mode() {
+    if let Some((w, h)) = FULLSCREEN_SIZE.get() {
+        let scale = configured_render_scale(w, h);
+        tracing::info!(target: "aola_perf", mode = super_res_mode(), clarity = ?fullscreen_choice(),
+            "Fullscreen {}x{} -> {}x{}", (f64::from(w)*scale).round() as u32,
+            (f64::from(h)*scale).round() as u32, w, h);
+    }
+}
+
+#[cfg(windows)]
+fn fullscreen_choice() -> FullscreenClarity {
     init_prefs();
-    if SESSION_FSR1.get() {
+    SESSION_CLARITY.get().unwrap_or(if FULLSCREEN_NATIVE.get() {
+        FullscreenClarity::Native
+    } else {
+        FullscreenClarity::Follow
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn set_fullscreen_clarity(choice: FullscreenClarity) {
+    init_prefs();
+    if dlss_session() || SESSION_FSR1.get() {
+        SESSION_CLARITY.set(Some(choice));
+    } else if choice != FullscreenClarity::Dlss {
+        SESSION_CLARITY.set(None);
+        FULLSCREEN_NATIVE.set(choice == FullscreenClarity::Native);
+        save_prefs();
+    }
+    log_fullscreen_mode();
+}
+
+pub(crate) fn fullscreen_sharpening() -> bool {
+    #[cfg(windows)]
+    return FULLSCREEN_SIZE.get().is_some() && fullscreen_choice() != FullscreenClarity::Follow;
+    #[cfg(not(windows))]
+    false
+}
+
+pub(crate) fn fullscreen_active() -> bool {
+    #[cfg(windows)]
+    return FULLSCREEN_SIZE.get().is_some();
+    #[cfg(not(windows))]
+    false
+}
+
+pub fn super_res_mode() -> u8 {
+    #[cfg(windows)]
+    if fullscreen_sharpening() {
+        return if fullscreen_choice() == FullscreenClarity::Dlss
+            && dlss_session() && crate::gui::dlss::available()
+        {
+            DLSS_MODE
+        } else {
+            RCAS_MODE
+        };
+    }
+    windowed_mode()
+}
+
+fn windowed_mode() -> u8 {
+    init_prefs();
+    let saved = if SESSION_FSR1.get() {
         FSR1_MODE
     } else {
         SUPER_RES_MODE.get()
+    };
+    #[cfg(windows)]
+    if let Some(session) = SESSION_DLSS.get() {
+        return session.effective(saved, crate::gui::dlss::available);
     }
+    saved
+}
+
+#[cfg(windows)]
+pub(crate) fn dlss_session() -> bool {
+    init_prefs();
+    SESSION_DLSS.get().is_some()
 }
 
 pub fn set_super_res_mode(mode: u8) {
     init_prefs();
+    #[cfg(windows)]
+    if let Some(mut session) = SESSION_DLSS.get() {
+        session.select(mode, crate::gui::dlss::available);
+        SESSION_DLSS.set(Some(session));
+        return;
+    }
     if mode <= FSR1_MODE {
         SESSION_FSR1.set(false);
         SUPER_RES_MODE.set(mode);
@@ -302,9 +452,23 @@ pub fn set_spatial_scale(active: bool) {
 pub fn set_render_scale(scale: u16) {
     init_prefs();
     if [75, 100, 150, 200].contains(&scale) {
+        #[cfg(windows)]
+        if let Some(mut session) = SESSION_DLSS.get() {
+            session.fallback_scale = Some(scale);
+            SESSION_DLSS.set(Some(session));
+            return;
+        }
         RENDER_SCALE.set(scale);
         save_prefs();
     }
+}
+
+fn selected_render_scale() -> u16 {
+    #[cfg(windows)]
+    if let Some(scale) = SESSION_DLSS.get().and_then(|s| s.fallback_scale) {
+        return scale;
+    }
+    RENDER_SCALE.get()
 }
 
 pub fn render_scale(width: u32, height: u32) -> f64 {
@@ -315,10 +479,18 @@ pub fn render_scale(width: u32, height: u32) -> f64 {
 }
 
 fn configured_render_scale(width: u32, height: u32) -> f64 {
-    let scale = if super_res_mode() == FSR1_MODE {
-        2.0 / 3.0
-    } else {
-        f64::from(RENDER_SCALE.get()) / 100.0
+    if fullscreen_sharpening() {
+        return 1.0_f64.min(4096.0 / f64::from(width.max(height).max(1)));
+    }
+    scale_for_mode(super_res_mode(), width, height)
+}
+
+fn scale_for_mode(mode: u8, width: u32, height: u32) -> f64 {
+    let scale = match mode {
+        FSR1_MODE => 2.0 / 3.0,
+        #[cfg(windows)]
+        DLSS_MODE => 1.0,
+        _ => f64::from(selected_render_scale()) / 100.0,
     };
     scale.min(4096.0 / f64::from(width.max(height).max(1)))
 }
@@ -778,9 +950,75 @@ pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
         });
 }
 
+#[cfg(windows)]
+fn dlss_button(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>, current: u8) -> bool {
+    if dlss_session()
+        && ui.add_enabled(
+            crate::gui::dlss::available(),
+            egui::Button::selectable(current == DLSS_MODE, "DLSS 超分辨率（实验）"),
+        ).clicked()
+    {
+        let _ = events.send_event(RuffleEvent::AolaSuperRes(DLSS_MODE));
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn fullscreen_controls(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
+    use FullscreenClarity::{Dlss, Follow, Native};
+    let choice = fullscreen_choice();
+    let available = dlss_session() && crate::gui::dlss::available();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("全屏画质");
+        for (preset, label) in [(Native, "原生 + 锐化"), (Follow, "跟随窗口"), (Dlss, "DLSS + 锐化")] {
+            if preset == Dlss && !dlss_session() {
+                continue;
+            }
+            if ui.add_enabled(preset != Dlss || available,
+                egui::Button::selectable(choice == preset, label)).clicked()
+            {
+                let _ = events.send_event(RuffleEvent::AolaFullscreenClarity(preset));
+            }
+        }
+    });
+    if let Some((w, h)) = FULLSCREEN_SIZE.get() {
+        let scale = configured_render_scale(w, h);
+        let render_w = (f64::from(w) * scale).round() as u32;
+        let render_h = (f64::from(h) * scale).round() as u32;
+        ui.label(format!("游戏渲染 {render_w}×{render_h}　全屏输出 {w}×{h}"));
+        if fullscreen_sharpening() {
+            if super_res_mode() == DLSS_MODE {
+                ui.label(crate::gui::dlss::status());
+                if let Some((iw, ih)) = crate::gui::dlss::input_size() {
+                    ui.weak(format!("DLSS 输入 {iw}×{ih}，重建后进行一次 RCAS 锐化。"));
+                }
+            } else {
+                if choice == Dlss {
+                    ui.colored_label(ui.visuals().warn_fg_color, crate::gui::dlss::status());
+                }
+                ui.weak("当前使用 RCAS 锐化，未启用 DLSS 或 FSR 放大。");
+            }
+            ui.weak("退出全屏自动恢复窗口画质。要在全屏使用窗口设置，请选「跟随窗口」。");
+        }
+    } else {
+        ui.weak("全屏匹配当前屏幕的桌面分辨率，渲染长边上限 4096。退出后恢复窗口画质。");
+    }
+    if dlss_session() || SESSION_FSR1.get() {
+        ui.weak("本次全屏选择仅在测试会话中生效。");
+    }
+}
+
 pub fn show_image_controls(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
+    #[cfg(windows)]
+    {
+        fullscreen_controls(ui, events);
+        if fullscreen_sharpening() {
+            return;
+        }
+    }
     let current = super_res_mode();
-    let scale = RENDER_SCALE.get();
+    let scale = selected_render_scale();
     ui.label("画面处理");
     ui.horizontal_wrapped(|ui| {
         for (mode, label, _) in SUPER_RES_PRESETS {
@@ -788,10 +1026,35 @@ pub fn show_image_controls(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEven
                 let _ = events.send_event(RuffleEvent::AolaSuperRes(mode));
             }
         }
+        #[cfg(windows)]
+        dlss_button(ui, events, current);
     });
+    #[cfg(windows)]
+    if dlss_session() {
+        ui.weak("本次画面处理和渲染比例仅用于测试，退出后恢复原设置。");
+        if current == DLSS_MODE {
+            ui.label(crate::gui::dlss::status());
+            if let Some((width, height)) = crate::gui::dlss::input_size() {
+                ui.label(format!("原图按 100% 渲染（长边上限 4096），抖动采样至 {width}×{height} 后输入 DLSS。"));
+            }
+            ui.weak("需要额外显存。二维运动由画面估算，文字和快速移动的物体可能出现拖影。");
+            return;
+        }
+        if !crate::gui::dlss::available() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("DLSS 未启用。{}", crate::gui::dlss::status()),
+            );
+        } else {
+            ui.weak("DLSS 已暂停。重新选择后会重建画面历史。");
+        }
+    }
     if current == FSR1_MODE {
         ui.weak(format!("内部宽高按 2/3 渲染，经 EASU 放大、RCAS 锐化。切回其他模式恢复 {scale}%。"));
-        if SESSION_FSR1.get() {
+        let temporary = SESSION_FSR1.get();
+        #[cfg(windows)]
+        let temporary = temporary && !dlss_session();
+        if temporary {
             ui.label("仅本次启用 FSR 1。点击上方画面处理选项可保存选择。");
         }
     } else {
@@ -815,10 +1078,21 @@ pub fn show_super_res_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEven
         .iter()
         .find(|(m, _, _)| *m == current)
         .map_or("超分", |(_, _, short)| *short);
+    #[cfg(windows)]
+    let title = if current == DLSS_MODE { "DLSS 实验" } else { title };
     ui.menu_button(title, |ui| {
-        for (mode, label, _) in SUPER_RES_PRESETS {
-            if ui.selectable_label(mode == current, label).clicked() {
-                let _ = events.send_event(RuffleEvent::AolaSuperRes(mode));
+        if fullscreen_sharpening() {
+            #[cfg(windows)]
+            fullscreen_controls(ui, events);
+        } else {
+            for (mode, label, _) in SUPER_RES_PRESETS {
+                if ui.selectable_label(mode == current, label).clicked() {
+                    let _ = events.send_event(RuffleEvent::AolaSuperRes(mode));
+                    ui.close();
+                }
+            }
+            #[cfg(windows)]
+            if dlss_button(ui, events, current) {
                 ui.close();
             }
         }
@@ -949,6 +1223,97 @@ pub fn apply_scale(window: &Window, scale: u16, menu_height: f64) -> Option<Phys
 #[cfg(test)]
 mod image_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn fullscreen_preserves_windowed_settings_and_obeys_the_texture_limit() {
+        PREFS_LOADED.set(true);
+        FULLSCREEN_NATIVE.set(true);
+        SESSION_CLARITY.set(None);
+        SESSION_DLSS.set(None);
+        for mode in 0..=FSR1_MODE {
+            SUPER_RES_MODE.set(mode);
+            for pct in [75, 100, 150, 200] {
+                RENDER_SCALE.set(pct);
+                let before = configured_render_scale(1920, 1120);
+                set_fullscreen_active(Some((2560, 1440)));
+                assert_eq!(super_res_mode(), RCAS_MODE);
+                assert_eq!(configured_render_scale(2560, 1440), 1.0);
+                assert_eq!(configured_render_scale(8192, 4608), 0.5);
+                set_fullscreen_active(None);
+                assert_eq!(super_res_mode(), mode);
+                assert_eq!(configured_render_scale(1920, 1120), before);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fullscreen_can_follow_a_temporary_fsr_session_without_saving_it() {
+        PREFS_LOADED.set(true);
+        SESSION_FSR1.set(true);
+        FULLSCREEN_NATIVE.set(true);
+        set_fullscreen_active(Some((2560, 1440)));
+        set_fullscreen_clarity(FullscreenClarity::Follow);
+        assert_eq!(super_res_mode(), FSR1_MODE);
+        assert_eq!(configured_render_scale(2560, 1440), 2.0 / 3.0);
+        assert!(FULLSCREEN_NATIVE.get());
+        set_fullscreen_clarity(FullscreenClarity::Native);
+        assert_eq!(super_res_mode(), RCAS_MODE);
+        set_fullscreen_active(None);
+        assert_eq!(super_res_mode(), FSR1_MODE);
+        SESSION_FSR1.set(false);
+        SESSION_CLARITY.set(None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dlss_requires_both_selection_and_availability_and_restores_the_last_choice() {
+        for saved in 0..=FSR1_MODE {
+            let mut session = DlssSession {
+                selected: true,
+                fallback_mode: None,
+                fallback_scale: None,
+            };
+            assert_eq!(session.effective(saved, || false), saved);
+            assert_eq!(session.effective(saved, || true), DLSS_MODE);
+            for other in 0..=FSR1_MODE {
+                session.select(other, || panic!());
+                assert_eq!(session.effective(saved, || panic!()), other);
+                session.select(DLSS_MODE, || false);
+                assert_eq!(session.effective(saved, || true), other);
+                session.select(DLSS_MODE, || true);
+                assert_eq!(session.effective(saved, || true), DLSS_MODE);
+                assert_eq!(session.effective(saved, || false), other);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dlss_comparisons_do_not_replace_saved_mode_or_scale() {
+        PREFS_LOADED.set(true);
+        SESSION_FSR1.set(false);
+        SUPER_RES_MODE.set(FSR1_MODE);
+        RENDER_SCALE.set(150);
+        SESSION_DLSS.set(Some(DlssSession {
+            selected: true,
+            fallback_mode: None,
+            fallback_scale: None,
+        }));
+        set_super_res_mode(0);
+        set_render_scale(75);
+        assert_eq!(super_res_mode(), 0);
+        assert_eq!(configured_render_scale(1440, 840), 0.75);
+        assert_eq!(scale_for_mode(DLSS_MODE, 1440, 840), 1.0);
+        assert_eq!(scale_for_mode(DLSS_MODE, 8192, 4608), 0.5);
+        assert_eq!(SUPER_RES_MODE.get(), FSR1_MODE);
+        assert_eq!(RENDER_SCALE.get(), 150);
+        SESSION_DLSS.set(None);
+        assert_eq!(super_res_mode(), FSR1_MODE);
+        assert_eq!(configured_render_scale(1440, 840), 2.0 / 3.0);
+        assert_eq!(selected_render_scale(), 150);
+    }
 
     #[test]
     fn temporary_fsr_preserves_each_saved_filter_and_scale() {

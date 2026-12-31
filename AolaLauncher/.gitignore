@@ -2,4 +2,6 @@
 /target/
 /dist/
 /dist-release/
+/dist-release-10/
+/dist-release-11/
 /upstream/ruffle/target/

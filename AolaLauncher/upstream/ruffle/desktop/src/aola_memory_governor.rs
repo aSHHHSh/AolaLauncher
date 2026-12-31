@@ -29,6 +29,12 @@ const OS_PRESSURE_EXIT_LOAD: u32 = 75;
 const OS_EMERGENCY_ENTER_LOAD: u32 = 95;
 const COMMIT_RESERVE_MB: u64 = 1024;
 const OS_EMERGENCY_AVAIL_MB: u64 = 1024;
+// Only the upper 256 MiB of the physical reserve can use slices. All
+// emergency paths start on the triggering tick and retain a full collection.
+const GC_SYNC_RESERVE_MB: u64 = 768;
+const GC_SLICE: Duration = Duration::from_millis(4);
+const GC_YIELD: Duration = Duration::from_millis(3);
+const GC_DEADLINE: Duration = Duration::from_millis(2500);
 
 // Do not page out the active scene on a map change or battle exit.
 const MINIMIZED_TRIM_DELAY: Duration = Duration::from_secs(60);
@@ -41,6 +47,8 @@ const OS_PRESSURE_TRIM_COOLDOWN: Duration = Duration::from_secs(120);
 
 thread_local! {
     static LAST_INTERACTION: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static RUNTIME: RefCell<GovernorRuntime> = RefCell::new(GovernorRuntime::default());
+    static PENDING: RefCell<Option<Reclaim>> = const { RefCell::new(None) };
 }
 
 pub fn note_interaction() {
@@ -167,8 +175,10 @@ mod win_mem {
     }
 
     pub fn trim_cold_working_set() {
+        let start = std::time::Instant::now();
         let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
-        tracing::info!(target: "aola_mem_summary", kind = "working_set_trim", ok, "working set trim");
+        tracing::info!(target: "aola_mem_summary", kind = "working_set_trim",
+            ok, elapsed_us = start.elapsed().as_micros() as u64, "working set trim");
     }
 
     /// Returns `(working_set_bytes, private_bytes, page_fault_count)`.
@@ -245,6 +255,13 @@ fn defer_for_input(idle: Option<Duration>, pending: Duration) -> bool {
     idle.is_some_and(|d| d < INPUT_GRACE) && pending < MAX_INPUT_DEFERRAL
 }
 
+fn may_yield_gc(load: u32, free: u64, commit: u64, elapsed: Duration) -> bool {
+    load < OS_EMERGENCY_ENTER_LOAD
+        && free > GC_SYNC_RESERVE_MB
+        && commit > COMMIT_RESERVE_MB
+        && elapsed < GC_DEADLINE
+}
+
 fn auto_trim_due(
     enabled: bool,
     minimized_for: Option<Duration>,
@@ -260,6 +277,26 @@ fn auto_trim_due(
 #[cfg(test)]
 mod working_set_tests {
     use super::*;
+
+    #[test]
+    fn low_physical_reserve_still_triggers_emergency_before_yielding() {
+        for free in [769, 910, 1004, 1024] {
+            assert_eq!(
+                next_state_with_hysteresis(GovernorState::Normal, 0, 94, free, 4096, 0),
+                GovernorState::Emergency
+            );
+            assert!(may_yield_gc(94, free, 4096, Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn critical_pressure_and_deadline_finish_without_yielding() {
+        assert!(!may_yield_gc(95, 1004, 4096, Duration::ZERO));
+        assert!(!may_yield_gc(94, 768, 4096, Duration::ZERO));
+        assert!(!may_yield_gc(94, 1004, 1024, Duration::ZERO));
+        assert!(!may_yield_gc(90, 1536, 4096, GC_DEADLINE));
+        assert!(may_yield_gc(90, 1536, 4096, GC_DEADLINE - GC_SLICE));
+    }
 
     #[test]
     fn stable_private_commit_does_not_restart_emergency_gc() {
@@ -321,10 +358,25 @@ mod working_set_tests {
     }
 }
 
+struct Reclaim {
+    state: GovernorState,
+    manual: bool,
+    started: Instant,
+    next_slice: Instant,
+    process: (u64, u64, u64),
+    system: (u32, u64, u64),
+    stats: ruffle_core::MemoryReclaimStats,
+    busy: Duration,
+    slices: u32,
+    longest_us: u64,
+    forced: bool,
+}
+
+pub fn next_wake() -> Option<Instant> {
+    PENDING.with_borrow(|job| job.as_ref().map(|job| job.next_slice))
+}
+
 pub fn tick(player_controller: &PlayerController) {
-    thread_local! {
-        static RUNTIME: RefCell<GovernorRuntime> = RefCell::new(GovernorRuntime::default());
-    }
 
     let now = Instant::now();
     let manual_trim = MANUAL_TRIM_REQUESTED.swap(false, Ordering::Relaxed);
@@ -337,6 +389,16 @@ pub fn tick(player_controller: &PlayerController) {
                 .name("aola-ws-trim-manual".to_string())
                 .spawn(win_mem::trim_cold_working_set);
         }
+    }
+
+    #[cfg(windows)]
+    if let Some(next) = next_wake() {
+        if now >= next || manual_reclaim {
+            let mut job = PENDING.take().unwrap();
+            job.manual |= manual_reclaim;
+            advance(player_controller, job, now);
+        }
+        return;
     }
 
     let should_check = RUNTIME.with_borrow_mut(|rt| {
@@ -382,35 +444,6 @@ pub fn tick(player_controller: &PlayerController) {
     ruffle_core::aola_telemetry::update_process_memory(pm_before, ws_before, page_faults);
 
     let pm_before_mb = pm_before / (1024 * 1024);
-    let ws_before_mb = ws_before / (1024 * 1024);
-
-    // EmptyWorkingSet can remove hot pages too. Never trigger it merely
-    // because a map changed, a battle ended or the game has been open a while.
-    #[cfg(not(windows))]
-    let trimmed_ws = false;
-    #[cfg(windows)]
-    let trimmed_ws = RUNTIME.with_borrow_mut(|rt| {
-        let pressure = os_load >= OS_PRESSURE_TRIM_LOAD
-            || os_avail_mb <= OS_PRESSURE_TRIM_AVAIL_MB;
-        let minimized_for = rt.minimized_since.map(|t| now.saturating_duration_since(t));
-        let since_trim = rt.last_ws_trim.map(|t| now.saturating_duration_since(t));
-        if !auto_trim_due(is_smart_ws_trim_enabled(), minimized_for, pressure, since_trim) {
-            return false;
-        }
-        let spawned = std::thread::Builder::new()
-            .name("aola-ws-trim".to_owned())
-            .spawn(move || {
-                // The player might have returned while this worker was queued.
-                if pressure || (WINDOW_MINIMIZED.load(Ordering::Relaxed) && is_smart_ws_trim_enabled()) {
-                    win_mem::trim_cold_working_set();
-                }
-            })
-            .is_ok();
-        if spawned {
-            rt.last_ws_trim = Some(now);
-        }
-        spawned
-    });
 
     let (state, due) = RUNTIME.with_borrow_mut(|rt| {
         rt.state = next_state_with_hysteresis(
@@ -447,6 +480,7 @@ pub fn tick(player_controller: &PlayerController) {
     });
 
     if !due {
+        schedule_trim(os_load, os_avail_mb);
         ruffle_core::aola_telemetry::set_governor_state(state as u64);
         return;
     }
@@ -461,6 +495,7 @@ pub fn tick(player_controller: &PlayerController) {
         let last_scene_ms = ruffle_core::aola_telemetry::last_scene_switch_ms();
         let recent_scene = last_scene_ms > 0 && now_ms.saturating_sub(last_scene_ms) < SCENE_SWITCH_GRACE_MS;
         if in_battle || recent_scene {
+            schedule_trim(os_load, os_avail_mb);
             ruffle_core::aola_telemetry::set_governor_state(4);
             return;
         }
@@ -470,12 +505,114 @@ pub fn tick(player_controller: &PlayerController) {
     let aggressive = state == GovernorState::Emergency;
 
     let Some(mut player) = player_controller.get() else {
+        schedule_trim(os_load, os_avail_mb);
         return;
     };
     let reclaim_start = Instant::now();
+    #[cfg(windows)]
+    let sliced = aggressive && !manual_reclaim
+        && may_yield_gc(os_load, os_avail_mb, commit_avail_mb, Duration::ZERO)
+        && std::env::var_os("AOLA_SYNC_PRESSURE_GC").is_none_or(|value| value != "1");
+    #[cfg(windows)]
+    let reclaim = if sliced {
+        player.start_sliced_reclaim()
+    } else {
+        player.run_memory_reclaim(aggressive)
+    };
+    #[cfg(not(windows))]
     let reclaim = player.run_memory_reclaim(aggressive);
     drop(player);
 
+    let job = Reclaim {
+        state,
+        manual: manual_reclaim,
+        started: reclaim_start,
+        next_slice: reclaim_start,
+        process: (ws_before, pm_before, page_faults),
+        system: (os_load, os_avail_mb, commit_avail_mb),
+        busy: Duration::ZERO,
+        slices: 0,
+        longest_us: reclaim.gc_us,
+        forced: aggressive,
+        stats: reclaim,
+    };
+    #[cfg(windows)]
+    if sliced {
+        advance(player_controller, job, reclaim_start);
+        return;
+    }
+    finish(job, reclaim_start);
+}
+
+#[cfg(windows)]
+fn advance(controller: &PlayerController, mut job: Reclaim, slice_start: Instant) {
+    let Some(mut player) = controller.get() else {
+        return;
+    };
+    // Recheck on every slice, including immediately after cache eviction.
+    // Failure to read the OS counters falls back to synchronous collection.
+    let can_yield = !job.manual && win_mem::system_memory_pressure()
+        .is_some_and(|(load, free, commit)| may_yield_gc(load, free, commit, job.started.elapsed()));
+    let prior = job.stats.gc_us;
+    let complete = player.advance_pressure_gc(&mut job.stats, can_yield.then_some(GC_SLICE));
+    drop(player);
+    let Some(complete) = complete else {
+        return; // The movie was replaced. Never transfer GC state to a new arena.
+    };
+    job.forced = !can_yield;
+    job.slices += 1;
+    job.longest_us = job.longest_us.max(job.stats.gc_us - prior);
+    if complete {
+        finish(job, slice_start);
+    } else {
+        let elapsed = slice_start.elapsed();
+        crate::perf::record_phase(crate::perf::Phase::Reclaim, elapsed);
+        job.busy += elapsed;
+        job.next_slice = (Instant::now() + GC_YIELD).min(job.started + GC_DEADLINE);
+        PENDING.set(Some(job));
+    }
+}
+
+#[cfg(not(windows))]
+fn schedule_trim(_: u32, _: u64) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn schedule_trim(load: u32, free: u64) -> bool {
+    let now = Instant::now();
+    RUNTIME.with_borrow_mut(|rt| {
+        let pressure = load >= OS_PRESSURE_TRIM_LOAD || free <= OS_PRESSURE_TRIM_AVAIL_MB;
+        let minimized_for = rt.minimized_since.map(|t| now.saturating_duration_since(t));
+        let since_trim = rt.last_ws_trim.map(|t| now.saturating_duration_since(t));
+        if !auto_trim_due(is_smart_ws_trim_enabled(), minimized_for, pressure, since_trim) {
+            return false;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("aola-ws-trim".to_owned())
+            .spawn(move || {
+                if pressure || (WINDOW_MINIMIZED.load(Ordering::Relaxed) && is_smart_ws_trim_enabled()) {
+                    win_mem::trim_cold_working_set();
+                }
+            })
+            .is_ok();
+        if spawned {
+            rt.last_ws_trim = Some(now);
+        }
+        spawned
+    })
+}
+
+fn finish(job: Reclaim, slice_start: Instant) {
+    let (ws_before, pm_before, page_faults) = job.process;
+    let (os_load, os_avail_mb, commit_avail_mb) = job.system;
+    let pm_before_mb = pm_before / (1024 * 1024);
+    let ws_before_mb = ws_before / (1024 * 1024);
+    let reclaim = job.stats;
+    let state = job.state;
+    let aggressive = state == GovernorState::Emergency;
+    let manual_reclaim = job.manual;
+    let gc_wall_us = job.started.elapsed().as_micros() as u64;
     // GC object counts are not cycle counts. Let normal allocator purging
     // handle routine maintenance instead of forcing collection on the UI thread.
     let allocator_purge_us = if aggressive || manual_reclaim {
@@ -485,9 +622,9 @@ pub fn tick(player_controller: &PlayerController) {
     } else {
         0
     };
-    let elapsed = reclaim_start.elapsed();
+    let elapsed = slice_start.elapsed();
     crate::perf::record_phase(crate::perf::Phase::Reclaim, elapsed);
-    let reclaim_us = elapsed.as_micros() as u64;
+    let reclaim_us = (job.busy + elapsed).as_micros() as u64;
 
     #[cfg(windows)]
     let mem_after = win_mem::process_memory_info();
@@ -500,9 +637,16 @@ pub fn tick(player_controller: &PlayerController) {
     let pm_after_mb = pm_after / (1024 * 1024);
     let ws_after_mb = ws_after / (1024 * 1024);
     let pm_reclaimed_mb = pm_before_mb.saturating_sub(pm_after_mb);
+    // Do not evict hot pages immediately before traversing the arena. The GC
+    // and allocator may already have relieved physical pressure on their own.
+    #[cfg(windows)]
+    let (load, free, _) = win_mem::system_memory_pressure().unwrap_or(job.system);
+    #[cfg(not(windows))]
+    let (load, free, _) = job.system;
+    let trimmed_ws = schedule_trim(load, free);
 
     RUNTIME.with_borrow_mut(|rt| {
-        rt.last_reclaim = Some(now);
+        rt.last_reclaim = Some(job.started);
         rt.deferred_since = None;
         let evicted = reclaim.evicted_meshes + reclaim.evicted_bitmaps + reclaim.evicted_verified;
         if evicted == 0 && pm_reclaimed_mb < 32 {
@@ -519,6 +663,11 @@ pub fn tick(player_controller: &PlayerController) {
         cache_sweep_us = reclaim.cache_sweep_us,
         movie_stats_us = reclaim.movie_stats_us,
         gc_us = reclaim.gc_us,
+        gc_slices = job.slices,
+        gc_max_slice_us = job.longest_us,
+        gc_forced = job.forced,
+        gc_wall_us,
+        page_fault_delta = (pf_after as u32).wrapping_sub(page_faults as u32),
         allocator_purge_us,
         state = ruffle_core::aola_telemetry::governor_state_label(state as u64),
         aggressive,

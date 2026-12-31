@@ -1393,15 +1393,17 @@ fn show_graphics_page(
     glass_card(ui).show(ui, |ui| {
         graphics_backend_controls(ui, preferences, active_backend);
             ui.separator();
-            ui.label("窗口分辨率 (960×560 倍数)");
-            let current_scale = crate::aola_window::preferred_scale();
-            ui.horizontal_wrapped(|ui| {
-                for (scale, _, _, label) in crate::aola_window::RESOLUTION_PRESETS {
-                    if ui.selectable_label(scale == current_scale, label).clicked() {
-                        let _ = events.send_event(RuffleEvent::AolaWindowScale(scale));
+            if !crate::aola_window::fullscreen_active() {
+                ui.label("窗口分辨率 (960×560 倍数)");
+                let current_scale = crate::aola_window::preferred_scale();
+                ui.horizontal_wrapped(|ui| {
+                    for (scale, _, _, label) in crate::aola_window::RESOLUTION_PRESETS {
+                        if ui.selectable_label(scale == current_scale, label).clicked() {
+                            let _ = events.send_event(RuffleEvent::AolaWindowScale(scale));
+                        }
                     }
-                }
-            });
+                });
+            }
             crate::aola_window::show_image_controls(ui, events);
             ui.label("高帧率设置");
             let current_fps = crate::aola_window::target_fps();

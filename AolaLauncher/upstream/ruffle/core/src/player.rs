@@ -315,7 +315,7 @@ enum RunState {
     Stepping,
 }
 
-/// One synchronous player reclaim. Times exclude the desktop allocator purge.
+/// Times exclude the desktop allocator purge and time spent between slices.
 pub struct MemoryReclaimStats {
     pub evicted_meshes: usize,
     pub evicted_bitmaps: usize,
@@ -331,6 +331,17 @@ pub struct MemoryReclaimStats {
     pub cache_sweep_us: u64,
     pub movie_stats_us: u64,
     pub gc_us: u64,
+    #[cfg(windows)]
+    pressure_gc: Option<PressureGc>,
+}
+
+#[cfg(windows)]
+struct PressureGc {
+    arena: RcWeak<RefCell<GcArena>>,
+    // An existing cycle may already have marked resources released by the
+    // sweep. Finish it, then run a fresh cycle, just as in a full reclaim.
+    remaining: u8,
+    active: bool,
 }
 
 pub struct Player {
@@ -693,6 +704,83 @@ impl Player {
 
     /// Explicit or pressure-triggered full reclaim, separate from incremental maintenance.
     pub fn run_memory_reclaim(&mut self, aggressive: bool) -> MemoryReclaimStats {
+        self.reclaim_memory(aggressive, false)
+    }
+
+    #[cfg(windows)]
+    pub fn start_sliced_reclaim(&mut self) -> MemoryReclaimStats {
+        self.reclaim_memory(true, true)
+    }
+
+    /// Advance only on the player thread. None means a reload replaced the
+    /// arena. A budget is a yield point, never an interruption of finalization.
+    #[cfg(windows)]
+    pub fn advance_pressure_gc(
+        &mut self,
+        stats: &mut MemoryReclaimStats,
+        budget: Option<std::time::Duration>,
+    ) -> Option<bool> {
+        use gc_arena::arena::CollectionPhase::Sleeping;
+        let work = stats.pressure_gc.as_mut()?;
+        if !work.arena.ptr_eq(&Rc::downgrade(&self.gc_arena)) {
+            return None;
+        }
+        if work.remaining == 0 {
+            return Some(true);
+        }
+        let start = std::time::Instant::now();
+        let mut arena = self.gc_arena.borrow_mut();
+        let before = work.remaining;
+        // Normal player updates can advance or finish a cycle between calls.
+        if work.active && matches!(arena.collection_phase(), Sleeping) {
+            work.remaining -= 1;
+        }
+        while work.remaining > 0 {
+            if budget.is_none() {
+                Self::finish_gc_cycle(&mut arena);
+            } else {
+                if matches!(arena.collection_phase(), Sleeping) {
+                    // Wake a sleeping arena without charging a whole heap of
+                    // artificial debt at once. An empty arena needs no pass.
+                    if arena.metrics().total_gc_count() == 0 {
+                        work.remaining = 0;
+                        break;
+                    }
+                    for _ in 0..1024 {
+                        if arena.metrics().allocation_debt() > 0.0 {
+                            break;
+                        }
+                        arena.metrics().adjust_debt(2048.0);
+                    }
+                    // An unusually large heap can require more than one
+                    // wakeup batch. Do not count it as a completed cycle.
+                    if arena.metrics().allocation_debt() == 0.0 {
+                        work.active = false;
+                        break;
+                    }
+                }
+                Self::collect_gc_debt(&mut arena);
+            }
+            work.active = !matches!(arena.collection_phase(), Sleeping);
+            if !work.active {
+                work.remaining -= 1;
+            }
+            if budget.is_some_and(|limit| start.elapsed() >= limit) {
+                break;
+            }
+        }
+        stats.gc_after = arena.metrics().total_gc_count();
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        stats.gc_us += elapsed_us;
+        crate::aola_telemetry::record_gc(elapsed_us, u64::from(before - work.remaining), 0);
+        if work.remaining == 0 {
+            (stats.bmd_count, stats.bmd_heap_bytes, stats.bmd_mapped_bytes) =
+                crate::bitmap::bitmap_data::bitmap_data_stats();
+        }
+        Some(work.remaining == 0)
+    }
+
+    fn reclaim_memory(&mut self, aggressive: bool, sliced: bool) -> MemoryReclaimStats {
         let reclaim_start = std::time::Instant::now();
         let now_ms = crate::aola_display_cache::sample_clock();
         let idle_ms = if aggressive { 6_000 } else { 30_000 };
@@ -747,25 +835,36 @@ impl Player {
         let before_gc_us = gc_start.duration_since(reclaim_start).as_micros() as u64;
         let mut arena = self.gc_arena.borrow_mut();
         let gc_before = arena.metrics().total_gc_count();
-        if aggressive {
+        let mut completed = 0;
+        if aggressive && !sliced {
             if !matches!(
                 arena.collection_phase(),
                 gc_arena::arena::CollectionPhase::Sleeping
             ) {
                 Self::finish_gc_cycle(&mut arena);
+                completed += 1;
             }
             Self::finish_gc_cycle(&mut arena);
-        } else if !matches!(
-            arena.collection_phase(),
-            gc_arena::arena::CollectionPhase::Sleeping
-        ) {
+            completed += 1;
+        } else if !sliced
+            && !matches!(
+                arena.collection_phase(),
+                gc_arena::arena::CollectionPhase::Sleeping
+            )
+        {
             // Keep the movie library finalization step used by normal updates.
             // collect_debt() alone may sweep through the marked phase without it.
             Self::collect_gc_debt(&mut arena);
+            completed += u64::from(matches!(
+                arena.collection_phase(),
+                gc_arena::arena::CollectionPhase::Sleeping
+            ));
         }
         let gc_after = arena.metrics().total_gc_count();
         let gc_us = gc_start.elapsed().as_micros() as u64;
-        crate::aola_telemetry::record_gc(gc_us, (gc_after.saturating_sub(gc_before)) as u64, 0);
+        if !sliced {
+            crate::aola_telemetry::record_gc(gc_us, completed, 0);
+        }
 
         let (bmd_count, bmd_heap_bytes, bmd_mapped_bytes) =
             crate::bitmap::bitmap_data::bitmap_data_stats();
@@ -793,6 +892,18 @@ impl Player {
             cache_sweep_us,
             movie_stats_us: before_gc_us.saturating_sub(cache_sweep_us),
             gc_us,
+            #[cfg(windows)]
+            pressure_gc: sliced.then(|| {
+                let active = !matches!(
+                    arena.collection_phase(),
+                    gc_arena::arena::CollectionPhase::Sleeping
+                );
+                PressureGc {
+                    arena: Rc::downgrade(&self.gc_arena),
+                    remaining: 1 + u8::from(active),
+                    active,
+                }
+            }),
         }
     }
 

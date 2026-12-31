@@ -80,6 +80,8 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     offscreen_texture_pool: TexturePool,
     cab_texture_pool: TexturePool,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
+    #[cfg(windows)]
+    last_readback_trim: std::time::Instant,
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
     sr_cache: crate::icon_cache::IconCache<wgpu::Texture>,
@@ -281,6 +283,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             offscreen_texture_pool: TexturePool::new(),
             cab_texture_pool: TexturePool::new(),
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
+            #[cfg(windows)]
+            last_readback_trim: std::time::Instant::now(),
             chunk_buffers,
             active_frame,
             sr_cache: Default::default(),
@@ -724,6 +728,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
         self.sr_cache.end_frame();
+        // Leave even oversized readbacks reusable between checks during a burst.
+        #[cfg(windows)]
+        if self.last_readback_trim.elapsed() >= std::time::Duration::from_secs(2) {
+            self.last_readback_trim = std::time::Instant::now();
+            self.offscreen_buffer_pool.trim_idle_readbacks();
+        }
         static EXPIRE_IDLE_TEXTURES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("AOLA_IDLE_TEXTURE_EXPIRY").is_none_or(|value| value != "0")
         });

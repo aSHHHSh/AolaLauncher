@@ -74,6 +74,12 @@ impl MovieViewport {
             y * f64::from(self.height) / f64::from(self.texture_height) + f64::from(self.top),
         )
     }
+
+    fn ime_rect(&self, x: f64, y: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
+        let (left, top) = self.to_window(x, y);
+        let (right, bottom) = self.to_window(x + w, y + h);
+        (left, top, (right - left).max(4.0), (bottom - top).max(16.0))
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +121,15 @@ mod viewport_tests {
             assert!((x - 931.25).abs() < 1e-9);
             assert!((y - 497.125).abs() < 1e-9);
         }
+        for menu in [true, false] {
+            let top = movie_top_px(menu, 1.25);
+            let view = MovieViewport::new(961, 593, top, |_, _| 2.0 / 3.0);
+            let (x, y) = view.to_movie(100.0, 90.0);
+            let (right, bottom) = view.to_movie(180.0, 122.0);
+            let (left, top, w, h) = view.ime_rect(x, y, right - x, bottom - y);
+            assert!((left - 100.0).abs() < 1e-9 && (top - 90.0).abs() < 1e-9);
+            assert!((w - 80.0).abs() < 1e-9 && (h - 32.0).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -141,9 +156,15 @@ pub struct GuiController {
     present_mode: wgpu::PresentMode,
     movie_view_renderer: Arc<MovieViewRenderer>,
     fsr_target: Option<FsrTarget>,
+    #[cfg(windows)]
+    dlss_target: Option<super::dlss::Target>,
     // Note that `window.get_inner_size` can change at any point on x11, even between two lines of code.
     // Use this instead.
     size: PhysicalSize<u32>,
+    // Only the Windows game window owns the fullscreen and DPI state.
+    // The control panel and workshop share the GPU, but have their own display.
+    #[cfg(windows)]
+    aola_layout: Option<(bool, f64)>,
     /// If this is set, we should not render the main menu.
     appearance_window: bool,
     no_gui: bool,
@@ -178,6 +199,8 @@ impl GuiController {
             ))
             .map_err(|e| anyhow!(e.to_string()))?;
             let adapter_info = adapter.get_info();
+            #[cfg(windows)]
+            super::dlss::attach(&device, &queue, &adapter_info);
             tracing::info!(
                 "Using graphics API {} on {} (type: {:?})",
                 adapter_info.backend.to_str(),
@@ -257,6 +280,12 @@ impl GuiController {
         );
         egui_winit.set_max_texture_side(descriptors.limits.max_texture_dimension_2d as usize);
 
+        #[cfg(windows)]
+        let aola_layout = (shared.is_none() && crate::aola_window::enabled()).then(|| {
+            let fullscreen = window.fullscreen().is_some();
+            crate::aola_window::set_fullscreen_active(fullscreen.then_some((size.width, size.height)));
+            (fullscreen, window.scale_factor())
+        });
         let movie_view_renderer = Arc::new(MovieViewRenderer::new(
             &descriptors.device,
             surface_format,
@@ -310,7 +339,11 @@ impl GuiController {
             present_mode,
             movie_view_renderer,
             fsr_target: None,
+            #[cfg(windows)]
+            dlss_target: None,
             size,
+            #[cfg(windows)]
+            aola_layout,
             appearance_window: false,
             no_gui,
             theme_controller,
@@ -345,8 +378,37 @@ impl GuiController {
         &self.window
     }
 
+    pub(crate) fn is_aola_main(&self) -> bool {
+        #[cfg(windows)]
+        return self.aola_layout.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn aola_layout_changed(&self) -> bool {
+        self.aola_layout.is_some_and(|old| {
+            old != (self.window.fullscreen().is_some(), self.window.scale_factor())
+        })
+    }
+
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width > 0 && size.height > 0 {
+            #[cfg(windows)]
+            if let Some(old) = self.aola_layout {
+                let fullscreen = self.window.fullscreen().is_some();
+                let layout = (fullscreen, self.window.scale_factor());
+                if self.size == size && old == layout {
+                    return;
+                }
+                self.aola_layout = Some(layout);
+                crate::aola_window::set_fullscreen_active(fullscreen.then_some((size.width, size.height)));
+                if self.size == size {
+                    // A different menu offset only needs new blit vertices.
+                    self.update_movie_resolution();
+                    return;
+                }
+            }
             self.size = size;
             self.reconfigure_surface();
         }
@@ -367,6 +429,10 @@ impl GuiController {
                 view_formats: Default::default(),
             },
         );
+        self.update_movie_resolution();
+    }
+
+    fn update_movie_resolution(&self) {
         self.movie_view_renderer.update_resolution(
             &self.descriptors,
             self.window.fullscreen().is_none() && !self.no_gui,
@@ -452,7 +518,12 @@ impl GuiController {
     }
 
     fn movie_viewport(&self, size: PhysicalSize<u32>) -> MovieViewport {
-        let has_menu = self.window.fullscreen().is_none() && !self.no_gui;
+        let fullscreen = self.window.fullscreen().is_some();
+        #[cfg(windows)]
+        if self.is_aola_main() {
+            crate::aola_window::set_fullscreen_active(fullscreen.then_some((size.width, size.height)));
+        }
+        let has_menu = !fullscreen && !self.no_gui;
         MovieViewport::new(
             size.width,
             size.height,
@@ -683,6 +754,19 @@ impl GuiController {
         let upscale = (mode == crate::aola_window::FSR1_MODE)
             .then(|| self.movie_viewport(self.size))
             .filter(|viewport| viewport.render_scale < 1.0);
+        #[cfg(windows)]
+        let dlss = if main_timing.is_some() && mode == crate::aola_window::DLSS_MODE {
+            let viewport = self.movie_viewport(self.size);
+            movie_view.and_then(|movie| super::dlss::render(
+                &mut self.dlss_target, movie, &self.descriptors.device, &self.descriptors.queue,
+                (viewport.width, viewport.height),
+            ))
+        } else {
+            super::dlss::retire(&mut self.dlss_target);
+            None
+        };
+        #[cfg(not(windows))]
+        let dlss = None;
         if let (Some(movie), Some(viewport)) = (movie_view, upscale) {
             movie.upscale(
                 &self.descriptors.device,
@@ -714,7 +798,7 @@ impl GuiController {
                 .forget_lifetime();
 
             if let Some(movie_view) = movie_view {
-                movie_view.render(mode, self.fsr_target.as_ref(), &mut render_pass);
+                movie_view.render(mode, self.fsr_target.as_ref(), dlss, &mut render_pass);
             }
 
             self.egui_renderer
@@ -789,7 +873,19 @@ impl GuiController {
         });
     }
 
+    pub(crate) fn sync_movie_ime_area(&self, x: f64, y: f64, w: f64, h: f64) {
+        let (x, y, w, h) = self.movie_viewport(self.size).ime_rect(x, y, w, h);
+        self.window.set_ime_cursor_area(
+            PhysicalPosition::new(x, y),
+            PhysicalSize::new(w, h),
+        );
+    }
+
     pub fn set_ime_cursor_area(&self, cursor_area: ImeCursorArea) {
+        if self.is_aola_main() {
+            self.sync_movie_ime_area(cursor_area.x, cursor_area.y, cursor_area.width, cursor_area.height);
+            return;
+        }
         self.window.set_ime_cursor_area(
             self.movie_to_window_position(cursor_area.x, cursor_area.y),
             PhysicalSize::new(cursor_area.width, cursor_area.height),

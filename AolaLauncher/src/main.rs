@@ -138,6 +138,13 @@ fn run(mode: LaunchMode, args: &[OsString]) -> Result<(), Box<dyn Error>> {
             } else {
                 filter.to_owned()
             };
+            // Opt-in local performance runs can confirm a rejected HD atlas
+            // without enabling the broader appearance or network diagnostics.
+            let filter = if env::var_os("AOLA_PERF_DIR").is_some() {
+                format!("{filter},ruffle_core::aola_spine=warn")
+            } else {
+                filter
+            };
             let mut player = Command::new(bin);
             configure_player(&mut player, mode);
             player.env("AOLA_LOGIN_STAGE_LOG",&log).env("AOLA_START_URL",&movie)
@@ -206,6 +213,8 @@ fn configure_player(player: &mut Command, mode: LaunchMode) {
         if mode == LaunchMode::Dx12At60Fsr1 {
             player.env("XINGQI_SESSION_FSR1", "1");
         }
+    } else if cfg!(windows) && env::var_os("XINGQI_SESSION_DLSS").is_some_and(|v| v == "1") {
+        player.args(["--graphics", "dx12", "--power", "high"]);
     } else if memory_probe_enabled() {
         if let Some(backend) = env::var("AOLA_DIAGNOSTIC_GRAPHICS").ok()
             .filter(|backend| matches!(backend.as_str(), "dx12" | "vulkan" | "gl"))

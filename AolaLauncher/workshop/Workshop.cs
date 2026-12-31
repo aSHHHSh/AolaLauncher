@@ -99,7 +99,8 @@ sealed class Workshop : Form {
     }
     volatile bool rendering;
     volatile bool cancelRender;
-    string blenderExe=@"D:\Blender\blender.exe";
+    // Only use the Blender installation explicitly chosen in this session.
+    string blenderExe=string.Empty;
     string PickModel(){
         using(var box=new OpenFileDialog()){
             box.Title="选择可信的本地模型或工程";

@@ -1,4 +1,4 @@
-param([Alias('Profile')][ValidateSet('dev','release')][string]$BuildProfile = 'dev', [string]$OutputDirectory, [switch]$NativeMemoryProbe)
+param([Alias('Profile')][ValidateSet('dev','release')][string]$BuildProfile = 'dev', [string]$OutputDirectory, [switch]$NativeMemoryProbe, [switch]$Community)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $localCargo = Join-Path $PSScriptRoot '.tools/cargo'
@@ -37,7 +37,27 @@ try {
 }
 $env:AOLA_ICON_RES = Join-Path $PSScriptRoot 'target/aola-icon.res'
 $env:AOLA_SKIP_WINRES = '1'
-$env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target'
+$launcherTarget = Join-Path $PSScriptRoot 'target'
+$playerTarget = Join-Path $ruffle 'target'
+if ($Community) {
+    if ($BuildProfile -ne 'release' -or $NativeMemoryProbe -or !$OutputDirectory) {
+        throw '社区包请指定 -Profile release 及独立的 -OutputDirectory，不能启用内存探针。'
+    }
+    $launcherTarget = Join-Path $PSScriptRoot 'target/community/launcher'
+    $playerTarget = Join-Path $PSScriptRoot 'target/community/player'
+    $env:AOLA_DLSS_BRIDGE_SHA256 = $null
+    $flags = if ($env:CARGO_ENCODED_RUSTFLAGS) {
+        $env:CARGO_ENCODED_RUSTFLAGS.Split([char]31)
+    } elseif ($env:RUSTFLAGS) { $env:RUSTFLAGS.Trim() -split '\s+' }
+    $flags = @($flags) + @('--cfg=web_sys_unstable_apis', '-Cstrip=symbols')
+    foreach ($root in @($env:USERPROFILE, $env:CARGO_HOME, $PSScriptRoot)) {
+        if (!$root) { continue }
+        $flags += "--remap-path-prefix=$root=build"
+        $flags += "--remap-path-prefix=$($root.Replace('\','/'))=build"
+    }
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+}
+$env:CARGO_TARGET_DIR = $launcherTarget
 Invoke-Checked cargo @('test','--locked')
 $profileArgs = @()
 $folder = 'debug'
@@ -55,7 +75,7 @@ try {
         # libmimalloc-sys generates a UTF-8 include path in its C++ wrapper.
         $env:CXXFLAGS_x86_64_pc_windows_msvc = ("$savedMsvcFlags /utf-8").Trim()
     }
-    $env:CARGO_TARGET_DIR = Join-Path $ruffle 'target'
+    $env:CARGO_TARGET_DIR = $playerTarget
     $desktopFeatures = if ($NativeMemoryProbe) { @('--features','aola-native-memory-probe') } else { @() }
     Invoke-Checked cargo (@('build','--locked','-p','ruffle_desktop') + $profileArgs + $desktopFeatures)
 } finally {
@@ -64,10 +84,10 @@ try {
 }
 if ($OutputDirectory) { $package = $OutputDirectory }
 $dist = New-Item -Force -ItemType Directory $package
-foreach ($file in @('xingqi-dx12-60.cmd', 'xingqi-fsr1.cmd', 'FSR-LICENSE.txt')) {
+foreach ($file in @('xingqi-dx12-60.cmd', 'xingqi-fsr1.cmd', 'xingqi-perf10.cmd', 'FSR-LICENSE.txt')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $dist.FullName -Force
 }
-$files = foreach ($source in @("target/$folder/aola-launcher.exe","$ruffle/target/$folder/ruffle_desktop.exe")) {
+$files = foreach ($source in @("$launcherTarget/$folder/aola-launcher.exe","$playerTarget/$folder/ruffle_desktop.exe")) {
     $name = if ((Split-Path -Leaf $source) -eq 'aola-launcher.exe') { 'xingqi-launcher.exe' } else { Split-Path -Leaf $source }
     Copy-Item -LiteralPath $source -Destination (Join-Path $dist.FullName $name) -Force
     $hash = (Get-FileHash -LiteralPath $source).Hash

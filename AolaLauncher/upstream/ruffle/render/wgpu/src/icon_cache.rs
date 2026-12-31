@@ -5,12 +5,22 @@ use std::num::NonZeroUsize;
 
 const CAPACITY: usize = 224;
 const MAX_BYTES: usize = 18 * 1024 * 1024;
-const IDLE_FRAMES: u64 = 360;
 const EVICTIONS_PER_FRAME: usize = 4;
+
+// The Windows idle budget is independent of display refresh. Other platforms
+// keep their existing frame counter and do not need a monotonic clock here.
+#[cfg(windows)]
+type IconStamp = std::time::Instant;
+#[cfg(windows)]
+const ICON_IDLE: std::time::Duration = std::time::Duration::from_secs(6);
+#[cfg(not(windows))]
+type IconStamp = u64;
+#[cfg(not(windows))]
+const IDLE_FRAMES: u64 = 360;
 
 struct Entry<T> {
     size: (u32, u32),
-    last_frame: u64,
+    last_used: IconStamp,
     output: T,
 }
 
@@ -19,6 +29,7 @@ pub(crate) struct IconCache<T> {
     // The same byte stream can also be reshaped, so check dimensions on hits.
     entries: LruCache<Box<[u8]>, Entry<T>>,
     bytes: usize,
+    #[cfg(not(windows))]
     frame: u64,
 }
 
@@ -33,22 +44,38 @@ impl<T> Default for IconCache<T> {
         Self {
             entries: LruCache::new(NonZeroUsize::new(CAPACITY).unwrap()),
             bytes: 0,
+            #[cfg(not(windows))]
             frame: 0,
         }
     }
 }
 
 impl<T> IconCache<T> {
+    fn stamp(&self) -> IconStamp {
+        #[cfg(windows)]
+        {
+            std::time::Instant::now()
+        }
+        #[cfg(not(windows))]
+        {
+            self.frame
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
     pub(crate) fn get(&mut self, size: (u32, u32), pixels: &[u8]) -> Option<&T> {
+        self.get_at(size, pixels, self.stamp())
+    }
+
+    fn get_at(&mut self, size: (u32, u32), pixels: &[u8], now: IconStamp) -> Option<&T> {
         let entry = self.entries.get_mut(pixels)?;
         if entry.size != size {
             return None;
         }
-        entry.last_frame = self.frame;
+        entry.last_used = now;
         Some(&entry.output)
     }
 
@@ -60,7 +87,7 @@ impl<T> IconCache<T> {
         let entry = Entry {
             size,
             output,
-            last_frame: self.frame,
+            last_used: self.stamp(),
         };
         if let Some((removed, _)) = self.entries.push(pixels.into(), entry) {
             self.bytes -= charge(removed.len());
@@ -78,12 +105,23 @@ impl<T> IconCache<T> {
     }
 
     pub(crate) fn end_frame(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
+        #[cfg(not(windows))]
+        {
+            self.frame = self.frame.wrapping_add(1);
+        }
+        self.expire_idle(self.stamp());
+    }
+
+    fn expire_idle(&mut self, now: IconStamp) {
         for _ in 0..EVICTIONS_PER_FRAME {
             let Some((_, oldest)) = self.entries.peek_lru() else {
                 break;
             };
-            if self.frame.wrapping_sub(oldest.last_frame) < IDLE_FRAMES {
+            #[cfg(windows)]
+            let keep = now.saturating_duration_since(oldest.last_used) < ICON_IDLE;
+            #[cfg(not(windows))]
+            let keep = now.wrapping_sub(oldest.last_used) < IDLE_FRAMES;
+            if keep {
                 break;
             }
             self.remove_oldest();
@@ -120,13 +158,59 @@ mod tests {
         for i in 0..216u8 {
             assert_eq!(c.get((64, 64), &vec![i; 64 * 64 * 4]), Some(&i));
         }
-        for _ in 0..IDLE_FRAMES {
+        #[cfg(not(windows))]
+        for _ in 1..IDLE_FRAMES {
             c.end_frame();
         }
+        let finish = |cache: &mut IconCache<u8>| {
+            #[cfg(windows)]
+            cache.expire_idle(std::time::Instant::now() + ICON_IDLE);
+            #[cfg(not(windows))]
+            cache.end_frame();
+        };
+        finish(&mut c);
         assert_eq!(c.entries.len(), 216 - EVICTIONS_PER_FRAME);
         for _ in 0..CAPACITY {
-            c.end_frame();
+            finish(&mut c);
         }
+        assert_eq!(c.bytes(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn icon_idle_budget_is_six_seconds_at_every_refresh_rate() {
+        use std::time::Duration;
+        for hz in [30, 60, 90, 120, 144, 240] {
+            let mut c = IconCache::default();
+            let pixels = vec![7; 24 * 24 * 4];
+            c.insert((24, 24), &pixels, 1);
+            let start = c.entries.peek_lru().unwrap().1.last_used;
+            for frame in 1..6 * hz {
+                c.expire_idle(start + Duration::from_secs_f64(f64::from(frame) / f64::from(hz)));
+            }
+            assert_eq!(c.entries.len(), 1, "early eviction at {hz} Hz");
+            c.expire_idle(start + Duration::from_secs(6));
+            assert_eq!(c.bytes(), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_matching_icon_hits_restart_the_idle_budget() {
+        use std::time::Duration;
+        let mut c = IconCache::default();
+        let pixels = vec![9; 24 * 48 * 4];
+        c.insert((24, 48), &pixels, 1);
+        let start = c.entries.peek_lru().unwrap().1.last_used;
+        let hit = start + Duration::from_secs(5);
+        assert_eq!(c.get_at((24, 48), &pixels, hit), Some(&1));
+        c.expire_idle(start + ICON_IDLE);
+        assert_eq!(c.entries.len(), 1);
+        let later = hit + Duration::from_millis(5999);
+        assert!(c.get_at((48, 24), &pixels, later).is_none());
+        c.expire_idle(later);
+        assert_eq!(c.entries.len(), 1);
+        c.expire_idle(hit + ICON_IDLE);
         assert_eq!(c.bytes(), 0);
     }
 

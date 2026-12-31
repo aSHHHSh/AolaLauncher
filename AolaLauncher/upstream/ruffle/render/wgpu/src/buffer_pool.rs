@@ -337,3 +337,82 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
         self.item.as_ref().expect("Item should exist until dropped")
     }
 }
+
+#[cfg(windows)]
+impl BufferPool<wgpu::Buffer, crate::utils::BufferDimensions> {
+    pub(crate) fn trim_idle_readbacks(&self) {
+        // Outstanding sync handles own their buffers outside this list.
+        let Ok(mut idle) = self.available.try_lock() else {
+            return;
+        };
+        let (idle_bytes, retired) = readback_budget::trim(&mut idle, |(buffer, _)| buffer.size());
+        let idle_count = idle.len();
+        drop(idle);
+        let trimmed_count = retired.len();
+        let trimmed_bytes = retired.iter().map(|(buffer, _)| buffer.size()).sum::<u64>();
+        // Release handles outside the lock and let wgpu manage in-flight work.
+        drop(retired);
+        if tracing::enabled!(target: "aola_memory", tracing::Level::INFO) {
+            tracing::info!(
+                target: "aola_memory", kind = "readback_pool",
+                idle_count, idle_bytes, trimmed_count, trimmed_bytes, "idle readback buffers"
+            );
+        } else if trimmed_count > 0 {
+            tracing::info!(
+                target: "aola_mem_summary", kind = "readback_pool",
+                idle_count, idle_bytes, trimmed_count, trimmed_bytes, "idle readback buffers"
+            );
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+mod readback_budget {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+
+    pub(super) fn trim<T>(idle: &mut Vec<T>, size: impl Fn(&T) -> u64) -> (u64, Vec<T>) {
+        let total = idle.iter().map(&size).sum::<u64>();
+        if total <= LIMIT {
+            return (total, Vec::new());
+        }
+
+        // A large buffer can serve smaller requests. Skip entries that cannot fit
+        // and fill the remaining budget with the next largest usable buffers.
+        idle.sort_unstable_by_key(|item| std::cmp::Reverse(size(item)));
+        let mut kept = 0;
+        let mut used = 0;
+        for i in 0..idle.len() {
+            let bytes = size(&idle[i]);
+            if bytes <= LIMIT - used {
+                idle.swap(kept, i);
+                kept += 1;
+                used += bytes;
+            }
+        }
+        (used, idle.split_off(kept))
+    }
+
+    #[test]
+    fn keeps_exact_budget_and_order_without_churn() {
+        let mut idle = vec![1, LIMIT - 1];
+        assert_eq!(trim(&mut idle, |v| *v), (LIMIT, vec![]));
+        assert_eq!(idle, [1, LIMIT - 1]);
+    }
+
+    #[test]
+    fn keeps_large_reusable_buffers_and_fills_gaps() {
+        let mut idle = vec![LIMIT / 4, LIMIT / 2, LIMIT + 1, LIMIT * 3 / 4];
+        let (bytes, mut retired) = trim(&mut idle, |v| *v);
+        assert_eq!(bytes, LIMIT);
+        assert_eq!(idle, [LIMIT * 3 / 4, LIMIT / 4]);
+        retired.sort_unstable();
+        assert_eq!(retired, [LIMIT / 2, LIMIT + 1]);
+    }
+
+    #[test]
+    fn releases_oversized_buffers_and_handles_empty_pool() {
+        let mut idle = vec![LIMIT + 1];
+        assert_eq!(trim(&mut idle, |v| *v), (0, vec![LIMIT + 1]));
+        assert_eq!(trim(&mut idle, |v| *v), (0, vec![]));
+    }
+}

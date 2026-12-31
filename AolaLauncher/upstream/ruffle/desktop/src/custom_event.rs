@@ -47,6 +47,8 @@ pub enum RuffleEvent {
     AolaFrameRate(u16),
     AolaSpeed(u16),
     AolaSuperRes(u8),
+    #[cfg(windows)]
+    AolaFullscreenClarity(crate::aola_window::FullscreenClarity),
     AolaVsync(bool),
     AolaReload,
 

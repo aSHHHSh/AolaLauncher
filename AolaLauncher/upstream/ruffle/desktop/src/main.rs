@@ -258,6 +258,9 @@ fn main() -> Result<(), Error> {
     };
 
     subscriber.init();
+    // Manual Streamline initialization precedes DXGI and the wgpu device.
+    #[cfg(windows)]
+    let _dlss = gui::dlss::Session::start();
     let _ = std::thread::Builder::new()
         .name("aola-custom-appearance".into())
         .spawn(|| {

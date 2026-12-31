@@ -127,11 +127,17 @@ impl MainWindow {
         Some(*anchor + player.time_til_next_frame().div_f64(rate))
     }
 
-    fn begin_movie_load(&mut self) {
+    fn begin_movie_load(&mut self, mut options: LaunchOptions, content: ContentDescriptor) {
         self.loaded = LoadingState::Loading;
         self.last_logic_tick = None;
         self.next_frame_time = None;
         self.next_render_time = Instant::now();
+        if self.gui.is_aola_main() {
+            // F5 reuses the original launch options, even after Alt+Enter.
+            // Start the new Flash stage in the actual state of the host window.
+            options.fullscreen = self.start_fullscreen || self.gui.window().fullscreen().is_some();
+        }
+        self.gui.create_movie(&mut self.player, options, content);
     }
 
     pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
@@ -166,6 +172,17 @@ impl MainWindow {
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
             if !self.minimized && !self.occluded {
+                #[cfg(windows)]
+                if self.gui.aola_layout_changed() {
+                    // InvalidateRgn also fires when entering or leaving borderless
+                    // at the same pixel size, with no corresponding WM_SIZE.
+                    let size = self.gui.window().inner_size();
+                    if size.width == 0 || size.height == 0 {
+                        return;
+                    }
+                    self.gui.resize(size);
+                    self.update_movie_viewport(size);
+                }
                 let redraw = Instant::now();
                 let effective_fps = crate::aola_window::resolve_effective_render_fps(
                     self.gui.window(),
@@ -266,20 +283,35 @@ impl MainWindow {
                 // now, but it has to be polled, and it wouldn't tell us anything
                 // new: macOS reports minimized windows as occluded instead, and
                 // on Wayland it always returns `None`.)
-                let minimized = size.width == 0 && size.height == 0;
+                let minimized = if self.gui.is_aola_main() {
+                    size.width == 0 || size.height == 0
+                } else {
+                    size.width == 0 && size.height == 0
+                };
                 if minimized != self.minimized {
                     crate::perf::reset_live();
                 }
                 self.minimized = minimized;
                 crate::aola_memory_governor::set_window_minimized(self.minimized);
 
-                if let Some(mut player) = self.player.get() {
+                if self.gui.is_aola_main() {
+                    if minimized {
+                        return;
+                    }
+                    self.update_movie_viewport(size);
+                } else if let Some(mut player) = self.player.get() {
                     player.set_viewport_dimensions(self.gui.render_dimensions(size));
                 }
                 self.gui.window().request_redraw();
                 if matches!(self.loaded, LoadingState::WaitingForResize) {
                     self.loaded = LoadingState::Loaded;
                 }
+            }
+            #[cfg(windows)]
+            WindowEvent::ScaleFactorChanged { .. } if self.gui.is_aola_main() => {
+                // Let winit finish applying the DPI change first. A pending
+                // Resized will update both the surface and stage in one pass.
+                self.gui.window().request_redraw();
             }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
@@ -310,12 +342,7 @@ impl MainWindow {
             }
             WindowEvent::DroppedFile(file) => {
                 if let Some(content_descriptor) = ContentDescriptor::new_local(&file, None) {
-                    self.begin_movie_load();
-                    self.gui.create_movie(
-                        &mut self.player,
-                        LaunchOptions::from(&self.preferences),
-                        content_descriptor,
-                    );
+                    self.begin_movie_load(LaunchOptions::from(&self.preferences), content_descriptor);
                 }
             }
             WindowEvent::Focused(true) => {
@@ -526,7 +553,9 @@ impl MainWindow {
     }
 
     fn on_metadata(&mut self, swf_header: HeaderExt) {
-        let height_offset = if self.gui.window().fullscreen().is_some() || self.no_gui {
+        let fullscreen = self.gui.window().fullscreen().is_some();
+        let keep_fullscreen = self.gui.is_aola_main() && fullscreen;
+        let height_offset = if fullscreen || self.no_gui {
             0.0
         } else {
             MENU_HEIGHT as f64
@@ -534,12 +563,14 @@ impl MainWindow {
 
         // To prevent issues like waiting on resize indefinitely (#11364) or desyncing the window state on Windows,
         // do not resize while window is maximized.
-        let should_resize = !self.gui.window().is_maximized();
+        let should_resize = !keep_fullscreen && !self.gui.window().is_maximized();
+        let movie_width = swf_header.stage_size().width().to_pixels();
+        let movie_height = swf_header.stage_size().height().to_pixels();
+        if should_resize || self.gui.is_aola_main() {
+            crate::aola_window::set_movie_size(movie_width, movie_height);
+        }
 
         let (viewport_size, state) = if should_resize {
-            let movie_width = swf_header.stage_size().width().to_pixels();
-            let movie_height = swf_header.stage_size().height().to_pixels();
-
             let window_size: Size = match (self.preferred_width, self.preferred_height) {
                 (None, None) => LogicalSize::new(movie_width, movie_height + height_offset).into(),
                 (Some(width), None) => {
@@ -567,7 +598,6 @@ impl MainWindow {
                 .into(),
             };
 
-            crate::aola_window::set_movie_size(movie_width, movie_height);
             let window_size = if crate::aola_window::enabled()
                 && self.preferred_width.is_none()
                 && self.preferred_height.is_none()
@@ -614,13 +644,31 @@ impl MainWindow {
 
         self.loaded = state;
 
-        self.gui.window().set_fullscreen(if self.start_fullscreen {
-            Some(Fullscreen::Borderless(None))
-        } else {
-            None
-        });
+        if !keep_fullscreen {
+            self.gui.window().set_fullscreen(if self.start_fullscreen {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+        }
         self.gui.window().set_visible(true);
 
+        let viewport_size = if self.gui.is_aola_main() {
+            // --fullscreen is a startup request only. On later loads preserve
+            // both a manually entered fullscreen and a manually restored window.
+            self.start_fullscreen = false;
+            if self.gui.window().fullscreen().is_some() {
+                self.loaded = LoadingState::Loaded;
+            }
+            let size = self.gui.window().inner_size();
+            if size.width == 0 || size.height == 0 {
+                return;
+            }
+            self.gui.resize(size);
+            size
+        } else {
+            viewport_size
+        };
         if let Some(mut player) = self.player.get() {
             player.set_viewport_dimensions(self.gui.render_dimensions(viewport_size));
         }
@@ -685,6 +733,13 @@ impl MainWindow {
 
     fn refresh_movie_viewport(&mut self) {
         let size = self.gui.window().inner_size();
+        self.update_movie_viewport(size);
+        if size.width != 0 && size.height != 0 {
+            self.gui.window().request_redraw();
+        }
+    }
+
+    fn update_movie_viewport(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return; // Restoring the window will update the viewport.
         }
@@ -699,17 +754,13 @@ impl MainWindow {
             }
         }
         self.sync_ime_cursor_area();
-        self.gui.window().request_redraw();
     }
 
     fn sync_ime_cursor_area(&self) {
         if let Some(player) = self.player.get()
             && let Some((x, y, w, h)) = player.ime_cursor_area()
         {
-            let p0 = self.gui.movie_to_window_position(x, y);
-            let p1 = self.gui.movie_to_window_position(x + w, y + h);
-            let size = PhysicalSize::new((p1.x - p0.x).max(4.0), (p1.y - p0.y).max(16.0));
-            self.gui.window().set_ime_cursor_area(p0, size);
+            self.gui.sync_movie_ime_area(x, y, w, h);
         }
     }
 
@@ -1111,6 +1162,11 @@ impl ApplicationHandler<RuffleEvent> for App {
                 crate::aola_window::set_super_res_mode(mode);
                 main_window.refresh_movie_viewport();
             }
+            #[cfg(windows)]
+            (Some(main_window), RuffleEvent::AolaFullscreenClarity(choice)) => {
+                crate::aola_window::set_fullscreen_clarity(choice);
+                main_window.refresh_movie_viewport();
+            }
 
             (Some(main_window), RuffleEvent::AolaReload) => {
                 ruffle_core::aola_motion_interp::mark_scene_cut();
@@ -1119,15 +1175,11 @@ impl ApplicationHandler<RuffleEvent> for App {
 
             (Some(main_window), RuffleEvent::AolaLogin(desc, options, session)) => {
                 crate::login_bridge::accept(session);
-                main_window.begin_movie_load();
-                main_window.gui.create_movie(&mut main_window.player, *options, desc);
+                main_window.begin_movie_load(*options, desc);
             }
 
             (Some(main_window), RuffleEvent::Open(desc, options)) => {
-                main_window.begin_movie_load();
-                main_window
-                    .gui
-                    .create_movie(&mut main_window.player, *options, desc);
+                main_window.begin_movie_load(*options, desc);
             }
 
             (Some(main_window), RuffleEvent::OpenDialog(descriptor)) => {
@@ -1313,6 +1365,10 @@ impl ApplicationHandler<RuffleEvent> for App {
             ruffle_render_wgpu::aola_sr::set_in_battle(ruffle_core::aola_telemetry::is_in_battle());
             crate::aola_bgm::tick(&main_window.player, self.previous_volume);
             crate::aola_memory_governor::tick(&main_window.player);
+            #[cfg(windows)]
+            if crate::gui::dlss::take_viewport_change() {
+                main_window.refresh_movie_viewport();
+            }
             main_window.about_to_wait(self.gilrs.as_mut());
 
             // The event loop is finished; let's find out how long we need to wait for.
@@ -1322,6 +1378,10 @@ impl ApplicationHandler<RuffleEvent> for App {
             // timestamp in the past! Take that into consideration when changing this code.
             // Do not retain a stale WaitUntil after the player closes.
             let mut wake = main_window.next_frame_time;
+            // Run pending maintenance even for a paused movie. Never delay a frame.
+            if let Some(next) = crate::aola_memory_governor::next_wake() {
+                wake = Some(wake.map_or(next, |t| t.min(next)));
+            }
             // egui's delayed repaint does not drive this secondary winit window.
             // Only live pages need a clock. Never postpone the movie's next tick.
             if self.control_panel_visible && crate::insight_panel::live_page()
@@ -1341,6 +1401,10 @@ impl ApplicationHandler<RuffleEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        crate::gui::dlss::shutdown(
+            self.main_window.as_ref().map(|window| &window.gui.descriptors().device),
+        );
         crate::aola_bgm::shutdown();
         // `MainWindow` needs a tokio context to properly drop.
         {

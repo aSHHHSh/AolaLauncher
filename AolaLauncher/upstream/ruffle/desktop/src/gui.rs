@@ -4,6 +4,8 @@ pub mod dialogs;
 mod locale;
 mod menu_bar;
 mod movie;
+#[cfg(windows)]
+pub(crate) mod dlss;
 mod picker;
 mod theme;
 mod widgets;

@@ -20,6 +20,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use swf::{BlendMode, ColorTransform, Fixed8, Rectangle, Twips};
 
+#[cfg(target_os = "windows")]
+#[path = "aola_spine_atlas_guard.rs"]
+mod atlas_guard;
+
 #[derive(Clone, Debug)]
 struct AtlasRegion {
     page: usize,
@@ -308,6 +312,17 @@ struct Animation {
     draw_order: Vec<DrawOrderKey>,
 }
 
+// Some official battles export only 1_1 / 2_1 as the standing poses.
+// Keep the facing direction for both missing actions and the ground anchor.
+fn battle_idle(animations: &HashMap<String, Animation>, action: &str) -> Option<&'static str> {
+    let candidates = match action.split_once('_')?.0 {
+        "1" => ["1_0", "1_1"],
+        "2" => ["2_0", "2_1"],
+        _ => return None,
+    };
+    candidates.into_iter().find(|name| animations.contains_key(*name))
+}
+
 #[derive(Copy, Clone, Debug)]
 struct LocalBone {
     x: f32,
@@ -356,6 +371,8 @@ pub struct SpineAsset {
     default_anim: String,
     setup_bounds: (f32, f32, f32, f32),
     pages: Vec<AtlasPage>,
+    #[cfg(target_os = "windows")]
+    atlas_mismatch: Option<(usize, atlas_guard::Mismatch)>,
     portrait_factor: f32,
     battle_factor: f32,
 }
@@ -731,6 +748,27 @@ impl SpineAsset {
         }
 
         let regions = parse_atlas(atlas_text, &page_dims);
+        // Inspect the already decoded page on the worker, before its first upload.
+        // The registry (not the parser) distinguishes H5 fights from local packs.
+        #[cfg(target_os = "windows")]
+        let atlas_mismatch = pages.iter_mut().enumerate().find_map(|(page, p)| {
+            if regions.len() < atlas_guard::MIN_REGIONS {
+                return None;
+            }
+            let rgba = p.ready_rgba.get_mut().ok()?.as_deref()?;
+            let (w, h) = (p.width as f32, p.height as f32);
+            let rects = regions.values().filter(|r| r.page == page).map(|r| {
+                // parse_atlas already accounts for rotation in the packed UV bounds.
+                [
+                    (r.u * w).round() as usize,
+                    (r.v * h).round() as usize,
+                    (r.u2 * w).round() as usize,
+                    (r.v2 * h).round() as usize,
+                ]
+            });
+            atlas_guard::check(p.width as usize, p.height as usize, rgba, rects)
+                .map(|stats| (page, stats))
+        });
         let root: Value = serde_json::from_slice(json_bytes).ok()?;
 
         // 1. Parse bones
@@ -1612,7 +1650,7 @@ impl SpineAsset {
         } else if animations.contains_key("idle") {
             "idle".to_string()
         } else {
-            animations.keys().next().cloned().unwrap_or_default()
+            animations.keys().min().cloned().unwrap_or_default()
         };
 
         let mut asset = SpineAsset {
@@ -1630,6 +1668,8 @@ impl SpineAsset {
             default_anim,
             setup_bounds: (-200.0, -200.0, 200.0, 200.0),
             pages,
+            #[cfg(target_os = "windows")]
+            atlas_mismatch,
             portrait_factor: root["skeleton"]["portraitScale"].as_f64().unwrap_or(1.0).clamp(0.5, 1.6) as f32,
             battle_factor: root["skeleton"]["battleScale"].as_f64().unwrap_or(1.0).clamp(0.5, 1.6) as f32,
         };
@@ -2260,12 +2300,8 @@ impl SpineAsset {
         let mut slot_col_override: Vec<Option<[f32; 4]>> = vec![None; self.slots.len()];
         if let Some(anim) = anim {
             for tl in &anim.slots {
-                if !tl.attachment.is_empty() {
-                    slot_att_override[tl.slot] = Some(sample_attachment(&tl.attachment, 0.0));
-                }
-                if !tl.color.is_empty() {
-                    slot_col_override[tl.slot] = Some(sample_color(&tl.color, 0.0));
-                }
+                slot_att_override[tl.slot] = sample_attachment(&tl.attachment, 0.0);
+                slot_col_override[tl.slot] = sample_color(&tl.color, 0.0);
             }
         }
         let world = self.evaluate_skeleton(anim, 0.0, &slot_att_override);
@@ -2481,8 +2517,17 @@ impl SpineAsset {
         }
         let local_clip = crate::aola_local_appearance::action(key, anim_name);
         let clip_name = local_clip.as_deref().unwrap_or(anim_name);
+        let idle_clip = if align_bottom && key.starts_with("fight:") {
+            battle_idle(&self.animations, anim_name)
+        } else {
+            None
+        };
         let anim = self.animations.get(clip_name).or_else(|| {
-            if custom_action { None } else { self.animations.get(&self.default_anim) }
+            if custom_action {
+                None
+            } else {
+                self.animations.get(idle_clip.unwrap_or(&self.default_anim))
+            }
         });
         if custom_action && anim.is_none() {
             return false;
@@ -2534,20 +2579,18 @@ impl SpineAsset {
         let mut slot_col_override: Vec<Option<[f32; 4]>> = vec![None; self.slots.len()];
         if let Some(anim) = anim {
             for tl in &anim.slots {
-                if !tl.attachment.is_empty() {
-                    slot_att_override[tl.slot] = Some(sample_attachment(&tl.attachment, time));
-                }
-                if !tl.color.is_empty() {
-                    slot_col_override[tl.slot] = Some(sample_color(&tl.color, time));
-                }
+                slot_att_override[tl.slot] = sample_attachment(&tl.attachment, time);
+                slot_col_override[tl.slot] = sample_color(&tl.color, time);
             }
         }
 
         let world = self.evaluate_skeleton(anim, time, &slot_att_override);
 
         // For battle Spine (`align_bottom`), ALWAYS compute scale & foot anchor from the
-        // standing idle pose (`{side}_0`) so attacking never shrinks or shifts the pet!
-        let bounds_anim_key: String = if align_bottom
+        // standing idle pose so attacking never shrinks or shifts the pet.
+        let bounds_anim_key: String = if let Some(idle) = idle_clip {
+            idle.to_owned()
+        } else if align_bottom
             && let Some((side, _)) = anim_name.split_once('_')
         {
             format!("{side}_0")
@@ -2664,8 +2707,7 @@ impl SpineAsset {
         // Determine draw order for this frame
         let default_order: Vec<usize>;
         let draw_order: &[usize] = if let Some(order) = anim
-            .filter(|a| !a.draw_order.is_empty())
-            .map(|a| sample_draw_order(&a.draw_order, time))
+            .and_then(|a| sample_draw_order(&a.draw_order, time))
         {
             order
         } else {
@@ -3177,41 +3219,31 @@ fn sample_ik(keys: &[(f32, f32, f32, Curve)], time: f32) -> (f32, f32) {
     (k0.1 + (k1.1 - k0.1) * t, k0.2)
 }
 
-fn sample_attachment(keys: &[SlotAttachKey], time: f32) -> Option<&str> {
-    if time < keys[0].time {
-        return None;
-    }
-    let idx = keys.partition_point(|k| k.time <= time).saturating_sub(1);
-    keys[idx].name.as_deref()
+// None keeps the setup attachment. Only an explicit null key hides the slot.
+fn sample_attachment(keys: &[SlotAttachKey], time: f32) -> Option<Option<&str>> {
+    let idx = keys.partition_point(|k| k.time <= time).checked_sub(1)?;
+    Some(keys[idx].name.as_deref())
 }
 
-fn sample_color(keys: &[SlotColorKey], time: f32) -> [f32; 4] {
-    if keys.len() == 1 || time <= keys[0].time {
-        return keys[0].color;
-    }
-    let last = keys.len() - 1;
-    if time >= keys[last].time {
-        return keys[last].color;
-    }
-    let idx = keys.partition_point(|k| k.time <= time).saturating_sub(1);
+fn sample_color(keys: &[SlotColorKey], time: f32) -> Option<[f32; 4]> {
+    let idx = keys.partition_point(|k| k.time <= time).checked_sub(1)?;
     let k0 = &keys[idx];
-    let k1 = &keys[idx + 1];
+    let Some(k1) = keys.get(idx + 1) else {
+        return Some(k0.color);
+    };
     let frac = ((time - k0.time) / (k1.time - k0.time).max(1e-5)).clamp(0.0, 1.0);
     let t = k0.curve.apply(frac);
-    [
+    Some([
         k0.color[0] + (k1.color[0] - k0.color[0]) * t,
         k0.color[1] + (k1.color[1] - k0.color[1]) * t,
         k0.color[2] + (k1.color[2] - k0.color[2]) * t,
         k0.color[3] + (k1.color[3] - k0.color[3]) * t,
-    ]
+    ])
 }
 
-fn sample_draw_order(keys: &[DrawOrderKey], time: f32) -> &[usize] {
-    if keys.len() == 1 || time <= keys[0].time {
-        return &keys[0].order;
-    }
-    let idx = keys.partition_point(|k| k.time <= time).saturating_sub(1);
-    &keys[idx].order
+fn sample_draw_order(keys: &[DrawOrderKey], time: f32) -> Option<&[usize]> {
+    let idx = keys.partition_point(|k| k.time <= time).checked_sub(1)?;
+    Some(&keys[idx].order)
 }
 
 fn sample_deform(keys: &[DeformKey], time: f32) -> Vec<f32> {
@@ -3390,6 +3422,16 @@ fn registry() -> &'static Mutex<HashMap<String, (u64, Arc<SpineAsset>)>> {
 }
 
 pub fn register_spine(key: String, asset: Arc<SpineAsset>) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    if key.starts_with("fight:") {
+        if let Some((page, stats)) = asset.atlas_mismatch {
+            // Leave the original SWF bitmap in charge. Never retain or upload this page.
+            tracing::warn!(%key, page, ?stats, "H5 battle atlas mismatch, keeping Flash bitmap");
+            atlas_guard::suppress(key);
+            return None;
+        }
+        atlas_guard::forget(&key);
+    }
     let tick = REGISTRY_TICK.fetch_add(1, Ordering::Relaxed);
     let mut evicted = None;
     if let Ok(mut map) = registry().lock() {
@@ -3673,6 +3715,8 @@ pub fn has_spine(key: &str) -> bool {
 }
 
 pub fn remove_spine(key: &str) {
+    #[cfg(target_os = "windows")]
+    atlas_guard::forget(key);
     if let Ok(mut map) = registry().lock() {
         map.remove(key);
     }
@@ -3711,8 +3755,13 @@ pub fn parse_spine_request(url: &str) -> Option<(String, String, String)> {
             let id = &rest[..end];
             crate::aola_h5_pet::record_known_pet(id, "");
             let target_id = crate::aola_h5_pet::resolve_pet_mod(id);
+            let key = effective_registry_key(&format!("fight:{id}"));
+            #[cfg(target_os = "windows")]
+            if atlas_guard::suppressed(&key) {
+                return None;
+            }
             return Some((
-                effective_registry_key(&format!("fight:{id}")),
+                key,
                 format!("https://aola.100bt.com/h5/petfightassets/spine/pet{target_id}"),
                 format!("pet{target_id}"),
             ));
@@ -3772,6 +3821,65 @@ pub fn resolve_class_binding(class_name: &str) -> Option<(String, String, bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_slot_keys_keep_setup_until_their_time() {
+        let attachments = [
+            SlotAttachKey { time: 0.44, name: None },
+            SlotAttachKey { time: 0.8, name: Some("body".into()) },
+        ];
+        let colors = [
+            SlotColorKey { time: 0.5, color: [0.0; 4], curve: Curve::Linear },
+            SlotColorKey { time: 1.0, color: [1.0; 4], curve: Curve::Linear },
+        ];
+        let order = [DrawOrderKey { time: 0.4, order: vec![1, 0] }];
+        assert_eq!(sample_attachment(&attachments, 0.43), None);
+        assert_eq!(sample_attachment(&attachments, 0.44), Some(None));
+        assert_eq!(sample_attachment(&attachments, 0.8), Some(Some("body")));
+        assert_eq!(sample_color(&colors, 0.49), None);
+        assert_eq!(sample_color(&colors, 0.5), Some([0.0; 4]));
+        assert_eq!(sample_color(&colors, 0.75), Some([0.5; 4]));
+        assert_eq!(sample_color(&colors, 1.0), Some([1.0; 4]));
+        assert_eq!(sample_draw_order(&order, 0.39), None);
+        assert_eq!(sample_draw_order(&order, 0.4), Some(&[1, 0][..]));
+        assert_eq!(sample_attachment(&[], 0.0), None);
+        assert_eq!(sample_color(&[], 0.0), None);
+        assert_eq!(sample_draw_order(&[], 0.0), None);
+    }
+
+    #[test]
+    fn battle_idle_and_setup_bounds_keep_the_correct_facing() {
+        let image = image::RgbaImage::from_pixel(8, 12, image::Rgba([255; 4]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let atlas = "test.png\nsize: 8,12\nbody\n  xy: 0,0\n  size: 8,12\n";
+        let skeleton = serde_json::json!({
+            "bones": [{"name": "root"}],
+            "slots": [{"name": "slot", "bone": "root", "attachment": "body"}],
+            "skins": {"default": {"slot": {"body": {"width": 8, "height": 12}}}},
+            "animations": {
+                "2_6": {"slots": {"slot": {
+                    "attachment": [{"time": 0.4, "name": null}],
+                    "color": [{"time": 0.4, "color": "ffffff00"}]
+                }}},
+                "2_1": {},
+                "1_1": {}
+            }
+        });
+        let json = serde_json::to_vec(&skeleton).unwrap();
+        let asset = SpineAsset::parse(&json, atlas, png.get_ref()).unwrap();
+        assert_eq!(asset.default_anim, "1_1");
+        let bounds = asset.anim_bounds["2_6"];
+        assert_eq!(bounds, asset.anim_bounds["2_1"]);
+        assert!((bounds.2 - bounds.0 - 8.0).abs() < 0.001);
+        assert!((bounds.3 - bounds.1 - 12.0).abs() < 0.001);
+        let mut clips = asset.animations.clone();
+        assert_eq!(battle_idle(&clips, "1_0"), Some("1_1"));
+        assert_eq!(battle_idle(&clips, "2_0"), Some("2_1"));
+        assert_eq!(battle_idle(&clips, "2_6"), Some("2_1"));
+        clips.insert("2_0".into(), clips["2_1"].clone());
+        assert_eq!(battle_idle(&clips, "2_6"), Some("2_0"));
+    }
 
     #[test]
     fn reclaim_counts_expired_atlas_bytes_only_on_the_owning_thread() {
@@ -3864,6 +3972,38 @@ mod tests {
             resolve_class_binding("pet5681_2_1_1"),
             Some(("fight:5681".to_string(), "2_1".to_string(), true, Some(1)))
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mismatched_battle_atlas_stays_out_of_the_registry() {
+        use std::fmt::Write;
+
+        let image = image::RgbaImage::from_fn(512, 512, |_, y| {
+            image::Rgba([255, 255, 255, if (256..384).contains(&y) { 0 } else { 255 }])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut atlas = String::from("test.png\nsize: 512,512\n");
+        for i in 0..192 {
+            let (x, y) = (i % 16 * 32, i / 16 * 32);
+            writeln!(atlas, "part{i}\n  xy: {x}, {y}\n  size: 32, 32").unwrap();
+        }
+        let json = serde_json::json!({
+            "bones": [{"name": "root"}],
+            "slots": [{"name": "slot", "bone": "root", "attachment": "part0"}],
+            "skins": {"default": {"slot": {"part0": {"width": 32, "height": 32}}}},
+            "animations": {"1_1": {}}
+        });
+        let asset = SpineAsset::parse(&serde_json::to_vec(&json).unwrap(), &atlas, png.get_ref())
+            .expect("the local parser remains available");
+        let key = "fight:synthetic-atlas";
+        assert!(asset.atlas_mismatch.is_some());
+        assert!(register_spine(key.to_owned(), asset).is_none());
+        assert!(!has_spine(key));
+        assert!(atlas_guard::suppressed(key));
+        remove_spine(key);
+        assert!(!atlas_guard::suppressed(key));
     }
 
     #[test]
