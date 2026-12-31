@@ -704,6 +704,7 @@ pub struct App {
     appearance: Option<GuiController>,
     appearance_visible: bool,
     control_panel_visible: bool,
+    next_panel_refresh: Instant,
     last_panel_toggle: Option<std::time::Instant>,
     runtime: Option<tokio::runtime::Runtime>,
     gilrs: Option<Gilrs>,
@@ -743,6 +744,7 @@ impl App {
                 appearance: None,
                 appearance_visible: false,
                 control_panel_visible: false,
+                next_panel_refresh: Instant::now(),
                 last_panel_toggle: None,
                 runtime: Some(runtime),
                 gilrs,
@@ -1122,6 +1124,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 WindowEvent::CloseRequested => crate::aola_mod_ui::set_open(false),
                 WindowEvent::RedrawRequested if self.appearance_visible => {
                     panel.render_control_panel(&self.event_loop_proxy);
+                    self.next_panel_refresh = Instant::now() + Duration::from_millis(250);
                 }
                 WindowEvent::RedrawRequested => {}
                 _ => {
@@ -1166,6 +1169,7 @@ impl ApplicationHandler<RuffleEvent> for App {
             match event {
                 WindowEvent::RedrawRequested if self.control_panel_visible => {
                     panel.render_control_panel(&self.event_loop_proxy);
+                    self.next_panel_refresh = Instant::now() + Duration::from_millis(250);
                 }
                 WindowEvent::RedrawRequested => {}
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -1233,9 +1237,22 @@ crate::aola_memory_governor::tick(&main_window.player);
             // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
             // timestamp in the past! Take that into consideration when changing this code.
             // Do not retain a stale WaitUntil after the player closes.
-            event_loop.set_control_flow(
-                main_window.next_frame_time.map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
-            );
+            let mut wake = main_window.next_frame_time;
+            // egui's delayed repaint does not drive this secondary winit window.
+            // Only live pages need a clock. Never postpone the movie's next tick.
+            if self.control_panel_visible && crate::insight_panel::live_page()
+                && let Some(panel) = &self.control_panel
+            {
+                let now = Instant::now();
+                if now >= self.next_panel_refresh {
+                    if panel.window().is_minimized() != Some(true) {
+                        panel.window().request_redraw();
+                    }
+                    self.next_panel_refresh = now + Duration::from_millis(250);
+                }
+                wake = Some(wake.map_or(self.next_panel_refresh, |t| t.min(self.next_panel_refresh)));
+            }
+            event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
     }
 

@@ -42,6 +42,26 @@ pub fn metadata() {
     }
 }
 
+// The overlay and control panel share a copy on the UI thread. Snapshot sorts
+// the interval ring, so keep it out of the per-present path. Raw samples are
+// still recorded for each main-window present.
+pub fn display_snapshot() -> ruffle_core::aola_telemetry::TelemetrySnapshot {
+    type Snapshot = ruffle_core::aola_telemetry::TelemetrySnapshot;
+    thread_local! {
+        static DISPLAY: RefCell<Option<(Instant, Snapshot)>> = const { RefCell::new(None) };
+    }
+    DISPLAY.with_borrow_mut(|slot| {
+        if let Some((time, snapshot)) = slot.as_ref()
+            && time.elapsed() < Duration::from_millis(200)
+        {
+            return snapshot.clone();
+        }
+        let snapshot = ruffle_core::aola_telemetry::snapshot();
+        *slot = Some((Instant::now(), snapshot.clone()));
+        snapshot
+    })
+}
+
 impl Sample {
     // Only main-window presents enter this clock. The first frame after warmup
     // anchors the measured intervals, so no warmup time enters the percentiles.
@@ -99,6 +119,10 @@ impl Sample {
 
 pub fn show_sample_menu(ui: &mut egui::Ui) {
     ui.separator();
+    sample_controls(ui, true);
+}
+
+pub fn sample_controls(ui: &mut egui::Ui, in_menu: bool) {
     let elapsed = SAMPLE.with_borrow(|s| {
         s.as_ref()
             .map(|s| s.first.map_or(Duration::ZERO, |t| t.elapsed()))
@@ -122,7 +146,9 @@ pub fn show_sample_menu(ui: &mut egui::Ui) {
         .clicked()
     {
         start(None);
-        ui.close();
+        if in_menu {
+            ui.close();
+        }
     }
     REPORT.with_borrow(|s| {
         if let Some(text) = s {

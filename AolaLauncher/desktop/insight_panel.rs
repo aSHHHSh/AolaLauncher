@@ -5,6 +5,7 @@ use std::cell::RefCell;
 
 #[derive(Clone, PartialEq, Eq)]
 enum NavPage {
+    Overview,
     BattleData,
     Developer,
     Graphics,
@@ -45,11 +46,10 @@ thread_local! {
     static SIDE_FILTER: std::cell::Cell<SideFilter> = const { std::cell::Cell::new(SideFilter::All) };
     static SHOW_BAG_PETS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static APPLY_ATTR_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static AVATAR_TEX: RefCell<std::collections::HashMap<i64, egui::TextureHandle>> = RefCell::new(std::collections::HashMap::new());
-    static AVATAR_FETCHED: RefCell<std::collections::HashSet<i64>> = RefCell::new(std::collections::HashSet::new());
+    static AVATARS: RefCell<AvatarCache<egui::TextureHandle>> = RefCell::new(AvatarCache::new());
     static RECORD: RefCell<Option<Recording>> = const { RefCell::new(None) };
     static STATUS: RefCell<String> = const { RefCell::new(String::new()) };
-    static NAV: RefCell<NavPage> = const { RefCell::new(NavPage::BattleData) };
+    static NAV: RefCell<NavPage> = const { RefCell::new(NavPage::Overview) };
     static GRAPHICS_SAVE_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<std::sync::Weak<winit::window::Window>>> = const { RefCell::new(None) };
     static REPLAY: RefCell<Option<(usize, Vec<Value>)>> = const { RefCell::new(None) };
@@ -119,13 +119,17 @@ fn ensure_bg_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHan
     {
         return Some(tex);
     }
+    // Wait for explicit selection before retrying a missing or broken file.
+    if BG_ERR.with_borrow(Option::is_some) {
+        return None;
+    }
     match std::fs::read(path)
         .map_err(|e| format!("无法读取背景图片：{e}"))
         .and_then(|bytes| {
             image::load_from_memory(&bytes).map_err(|e| format!("不支持的图片格式：{e}"))
         }) {
         Ok(img) => {
-            let rgba = img.to_rgba8();
+            let rgba = img.into_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
             let tex = ctx.load_texture(
@@ -747,76 +751,273 @@ fn poll_live_battle() {
     }
 }
 
+const AVATAR_LIMIT: usize = 160;
+const AVATAR_WORKERS: usize = 4;
+const AVATAR_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+type AvatarPixels = Option<Vec<u8>>;
+
+struct AvatarCache<T> {
+    textures: std::collections::HashMap<i64, (u64, T)>,
+    tick: u64,
+    misses: std::collections::VecDeque<(i64, std::time::Instant)>,
+    jobs: Vec<(i64, std::sync::mpsc::Receiver<AvatarPixels>)>,
+}
+
+impl<T> AvatarCache<T> {
+    fn new() -> Self {
+        Self {
+            textures: Default::default(),
+            tick: 0,
+            misses: Default::default(),
+            jobs: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, id: i64) -> Option<&T> {
+        let (used, texture) = self.textures.get_mut(&id)?;
+        self.tick += 1;
+        *used = self.tick;
+        Some(texture)
+    }
+
+    // Only called after a texture miss. An unreserved ID can retry on the next
+    // repaint without growing a queue of stale requests.
+    fn reserve(
+        &mut self,
+        id: i64,
+        now: std::time::Instant,
+    ) -> Option<std::sync::mpsc::SyncSender<AvatarPixels>> {
+        if self.jobs.len() >= AVATAR_WORKERS || self.jobs.iter().any(|(key, _)| *key == id) {
+            return None;
+        }
+        while self.misses.front().is_some_and(|&(_, until)| now >= until) {
+            self.misses.pop_front();
+        }
+        if self.misses.iter().any(|&(key, _)| key == id) {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.jobs.push((id, rx));
+        Some(tx)
+    }
+
+    fn poll(&mut self, now: std::time::Instant, upload: impl Fn(i64, &[u8]) -> T) {
+        use std::sync::mpsc::TryRecvError;
+        for i in (0..self.jobs.len()).rev() {
+            let result = match self.jobs[i].1.try_recv() {
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => None,
+                Ok(pixels) => pixels,
+            };
+            let (id, _) = self.jobs.swap_remove(i);
+            if let Some(pixels) = result {
+                if self.textures.len() >= AVATAR_LIMIT
+                    && let Some((&oldest, _)) = self.textures.iter().min_by_key(|(_, (age, _))| *age)
+                {
+                    self.textures.remove(&oldest);
+                }
+                self.tick += 1;
+                self.textures.insert(id, (self.tick, upload(id, &pixels)));
+            } else {
+                if self.misses.len() >= AVATAR_LIMIT {
+                    self.misses.pop_front();
+                }
+                self.misses.push_back((id, now + AVATAR_RETRY));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod avatar_cache_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_least_recently_used_texture_is_evicted() {
+        let now = std::time::Instant::now();
+        let mut cache = AvatarCache::new();
+        for id in 1..=AVATAR_LIMIT as i64 + 1 {
+            cache.reserve(id, now).unwrap().send(Some(vec![1])).unwrap();
+            cache.poll(now, |key, _| key);
+            assert_eq!(cache.get(1), Some(&1));
+        }
+        assert_eq!(cache.textures.len(), AVATAR_LIMIT);
+        assert!(cache.get(2).is_none());
+        assert_eq!(cache.get(161), Some(&161));
+    }
+
+    #[test]
+    fn misses_are_bounded_and_retry_after_cooldown() {
+        let now = std::time::Instant::now();
+        let mut cache = AvatarCache::new();
+        for id in 1..=500 {
+            cache.reserve(id, now).unwrap().send(None).unwrap();
+            cache.poll(now, |_, _| ());
+            assert!(cache.reserve(id, now).is_none());
+        }
+        assert_eq!(cache.misses.len(), AVATAR_LIMIT);
+        assert!(cache.reserve(500, now + AVATAR_RETRY).is_some());
+        assert!(cache.misses.is_empty());
+    }
+
+    #[test]
+    fn identical_jobs_coalesce_and_disconnects_release_capacity() {
+        let now = std::time::Instant::now();
+        let mut cache = AvatarCache::new();
+        let mut tasks = Vec::new();
+        for id in 1..=AVATAR_WORKERS as i64 {
+            tasks.push(cache.reserve(id, now).unwrap());
+            assert!(cache.reserve(id, now).is_none());
+        }
+        assert!(cache.reserve(99, now).is_none());
+        drop(tasks.pop());
+        cache.poll(now, |_, _| ());
+        assert!(cache.reserve(AVATAR_WORKERS as i64, now).is_none());
+        assert!(cache.reserve(99, now).is_some());
+    }
+}
+
+fn read_avatar_pixels(race_id: i64) -> AvatarPixels {
+    let decode = |bytes: &[u8]| {
+        let img = image::load_from_memory(bytes).ok()?;
+        let rgba = img
+            .resize_exact(72, 72, image::imageops::FilterType::Triangle)
+            .into_rgba8();
+        Some(rgba.into_raw())
+    };
+    for key in ["pet_face", "pet_fight", "pet_newlarge", "h5_pet"] {
+        if let Some(bytes) = ruffle_core::aola_h5_pet::disk_cache_get(&format!("{key}_{race_id}.png"))
+            && let Some(pixels) = decode(&bytes)
+        {
+            return Some(pixels);
+        }
+    }
+    for variant in ["newlarge/type1", "fight"] {
+        let url = format!("https://aola.100bt.com/h5/peticon/{variant}/peticon{race_id}.png");
+        let mut cmd = std::process::Command::new("curl.exe");
+        cmd.args(["-fsSL", "--max-time", "4", &url]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+            && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
+            && let Some(pixels) = decode(&out.stdout)
+        {
+            ruffle_core::aola_h5_pet::disk_cache_put(&format!("pet_face_{race_id}.png"), &out.stdout);
+            return Some(pixels);
+        }
+    }
+    None
+}
+
 fn load_avatar_texture(ctx: &egui::Context, race_id: i64) -> Option<egui::TextureHandle> {
     if race_id <= 0 {
         return None;
     }
-    if let Some(existing) = AVATAR_TEX.with_borrow(|cache| cache.get(&race_id).cloned()) {
-        return Some(existing);
-    }
-    let candidates = [
-        format!("pet_face_{race_id}.png"),
-        format!("pet_fight_{race_id}.png"),
-        format!("pet_newlarge_{race_id}.png"),
-        format!("h5_pet_{race_id}.png"),
-    ];
-    for key in candidates {
-        if let Some(bytes) = ruffle_core::aola_h5_pet::disk_cache_get(&key)
-            && let Ok(img) = image::load_from_memory(&bytes)
-        {
-            let rgba = img
-                .resize_exact(72, 72, image::imageops::FilterType::Triangle)
-                .to_rgba8();
-            let color_img = egui::ColorImage::from_rgba_unmultiplied([72, 72], rgba.as_raw());
-            let tex = ctx.load_texture(
-                format!("aola-avatar-{race_id}"),
-                color_img,
+    AVATARS.with_borrow_mut(|cache| {
+        let now = std::time::Instant::now();
+        cache.poll(now, |id, pixels| {
+            ctx.load_texture(
+                format!("aola-avatar-{id}"),
+                egui::ColorImage::from_rgba_unmultiplied([72, 72], pixels),
                 egui::TextureOptions::LINEAR,
-            );
-            AVATAR_TEX.with_borrow_mut(|cache| {
-                if cache.len() > 160 {
-                    cache.clear();
-                }
-                cache.insert(race_id, tex.clone());
-            });
-            return Some(tex);
+            )
+        });
+        if let Some(existing) = cache.get(race_id) {
+            return Some(existing.clone());
         }
-    }
-    // Not on disk yet: fetch official H5 avatar once in background so it appears automatically.
-    let should_fetch = AVATAR_FETCHED.with_borrow_mut(|set| set.insert(race_id));
-    if should_fetch {
+        let tx = cache.reserve(race_id, now)?;
         let repaint = ctx.clone();
-        std::thread::Builder::new()
+        // A spawn error drops the sender. poll() treats that as a temporary miss.
+        let _ = std::thread::Builder::new()
             .name("aola-avatar-fetch".to_string())
             .spawn(move || {
-                let urls = [
-                    format!("https://aola.100bt.com/h5/peticon/newlarge/type1/peticon{race_id}.png"),
-                    format!("https://aola.100bt.com/h5/peticon/fight/peticon{race_id}.png"),
-                ];
-                for url in urls {
-                    let mut cmd = std::process::Command::new("curl.exe");
-                    cmd.args(["-fsSL", "--max-time", "4", &url]);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                    }
-                    if let Ok(out) = cmd.output()
-                        && out.status.success()
-                        && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
-                    {
-                        ruffle_core::aola_h5_pet::disk_cache_put(
-                            &format!("pet_face_{race_id}.png"),
-                            &out.stdout,
-                        );
-                        repaint.request_repaint();
-                        break;
-                    }
-                }
-            })
-            .ok();
+                let _ = tx.send(read_avatar_pixels(race_id));
+                repaint.request_repaint();
+            });
+        None
+    })
+}
+
+fn overview(ui: &mut egui::Ui, backend: wgpu::Backend) {
+    let snap = crate::perf::display_snapshot();
+    let accent = egui::Color32::from_rgb(124, 211, 244);
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("运行概览");
+        ui.weak(format!("{backend:?}"));
+        let target = crate::aola_window::target_fps();
+        if let Some((_, label)) = crate::aola_window::FPS_PRESETS.iter().find(|(v, _)| *v == target) {
+            ui.weak(format!("显示目标  {label}"));
+        }
+    });
+    ui.add_space(4.0);
+    let metrics = [
+        ("显示帧率", snap.actual_fps, "FPS"),
+        ("P99 帧间隔", snap.p99_frame_ms, "ms"),
+        ("进程私有内存", snap.private_bytes as f64 / 1048576.0, "MiB"),
+    ];
+    let compact = ui.available_width() < 470.0;
+    glass_card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.columns(3, |columns| {
+            for (col, (label, value, unit)) in columns.iter_mut().zip(metrics) {
+                col.label(egui::RichText::new(label).size(12.0));
+                let number = if value > 0.0 { format!("{value:.1}") } else { "—".to_owned() };
+                col.label(egui::RichText::new(number).size(if compact { 18.0 } else { 24.0 }).strong().color(accent));
+                col.weak(unit);
+            }
+        });
+        ui.separator();
+        ui.weak("只统计游戏主窗口。P99 越高，慢帧耗时越长。");
+    });
+    glass_card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.strong("记录一次卡顿");
+        ui.label("开始后切回游戏，预热 2 秒，再重复容易卡顿的操作。完成后在这里复制结果。");
+        crate::perf::sample_controls(ui, false);
+    });
+    ui.add_space(4.0);
+    ui.strong("常用操作");
+    ui.horizontal_wrapped(|ui| {
+        for (label, page) in [
+            ("调整画质与帧率", NavPage::Graphics),
+            ("查看对战数据", NavPage::BattleData),
+            ("设置战斗演出", NavPage::BattleVisuals),
+        ] {
+            if ui.button(label).clicked() {
+                NAV.with_borrow_mut(|nav| *nav = page);
+                redraw();
+            }
+        }
+    });
+}
+
+fn nav_button(ui: &mut egui::Ui, current: &mut NavPage, page: NavPage, label: &str) {
+    let selected = *current == page;
+    let text = if selected {
+        egui::RichText::new(label).strong().color(egui::Color32::WHITE)
+    } else {
+        egui::RichText::new(label).color(egui::Color32::from_rgb(205, 219, 240))
+    };
+    let button = egui::Button::selectable(selected, text)
+        .corner_radius(egui::CornerRadius::same(7))
+        .min_size(egui::vec2(ui.available_width(), 32.0));
+    if ui.add(button).clicked() {
+        *current = page;
     }
-    None
+}
+
+fn nav_heading(ui: &mut egui::Ui, label: &str) {
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(label).size(12.0).color(egui::Color32::from_rgb(138, 180, 217)));
+}
+
+pub fn live_page() -> bool {
+    NAV.with_borrow(|nav| matches!(nav, NavPage::Overview | NavPage::Graphics | NavPage::BattleData))
 }
 
 pub fn control_panel(
@@ -848,50 +1049,40 @@ pub fn control_panel(
         ))
         .inner_margin(egui::Margin::symmetric(10, 12));
 
+    let compact = ui.available_width() < 700.0;
     egui::Panel::left("aola_control_sidebar")
         .resizable(false)
-        .exact_size(152.0)
+        .exact_size(if compact { 132.0 } else { 162.0 })
         .frame(sidebar_frame)
         .show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("✦ 星启")
-                    .strong()
-                    .size(18.0)
-                    .color(egui::Color32::from_rgb(138, 198, 255)),
-            );
-            ui.weak("F1 打开/关闭");
-            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("星启").strong().size(21.0)
+                    .color(egui::Color32::from_rgb(139, 211, 255)));
+                ui.weak("F1");
+            });
             ui.separator();
-            ui.add_space(4.0);
-
             let mut current = NAV.with_borrow(Clone::clone);
-            let nav_btn = |ui: &mut egui::Ui, current: &mut NavPage, target: NavPage, label: &str| {
-                let selected = *current == target;
-                let btn = egui::Button::selectable(selected, label)
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .min_size(egui::vec2(130.0, 30.0));
-                if ui.add(btn).clicked() {
-                    *current = target;
+            egui::ScrollArea::vertical().id_salt("panel_navigation").show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                nav_heading(ui, "运行");
+                nav_button(ui, &mut current, NavPage::Overview, "运行概览");
+                nav_button(ui, &mut current, NavPage::Graphics, "画质与性能");
+                nav_heading(ui, "对战");
+                nav_button(ui, &mut current, NavPage::BattleData, "对战数据");
+                nav_button(ui, &mut current, NavPage::BattleVisuals, "战斗演出");
+                nav_heading(ui, "工具");
+                nav_button(ui, &mut current, NavPage::Plugins, "插件扩展");
+                nav_button(ui, &mut current, NavPage::Developer, "开发者工具");
+                nav_button(ui, &mut current, NavPage::Tools, "工具与帮助");
+                if !plugin_tabs.is_empty() {
+                    nav_heading(ui, "已启用扩展");
+                    for (pid, label) in &plugin_tabs {
+                        ui.push_id(pid, |ui| {
+                            nav_button(ui, &mut current, NavPage::PluginTab(pid.clone()), label);
+                        });
+                    }
                 }
-            };
-
-            nav_btn(ui, &mut current, NavPage::BattleData, "对战数据");
-            nav_btn(ui, &mut current, NavPage::Developer, "开发者工具");
-            nav_btn(ui, &mut current, NavPage::Graphics, "画质与性能");
-            nav_btn(ui, &mut current, NavPage::BattleVisuals, "战斗演出");
-            nav_btn(ui, &mut current, NavPage::Plugins, "插件扩展");
-            nav_btn(ui, &mut current, NavPage::Tools, "工具与帮助");
-
-            if !plugin_tabs.is_empty() {
-                ui.add_space(4.0);
-                ui.separator();
-                ui.weak("已启用扩展");
-                for (pid, label) in &plugin_tabs {
-                    nav_btn(ui, &mut current, NavPage::PluginTab(pid.clone()), label);
-                }
-            }
-
+            });
             NAV.with_borrow_mut(|n| *n = current);
         });
 
@@ -903,22 +1094,27 @@ pub fn control_panel(
         ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
         let page = NAV.with_borrow(Clone::clone);
         match page {
+            NavPage::Overview => {
+                egui::ScrollArea::vertical().id_salt("overview").show(ui, |ui| {
+                    overview(ui, active_backend);
+                });
+            }
             NavPage::BattleData => show_battle_data(ui, events),
             NavPage::Developer => {
                 crate::developer_panel::show(ui);
             }
             NavPage::Graphics => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("show_graphics_page").show(ui, |ui| {
                     show_graphics_page(ui, events, preferences, active_backend);
                 });
             }
             NavPage::BattleVisuals => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("battle_visuals_controls").show(ui, |ui| {
                     battle_visuals_controls(ui);
                 });
             }
             NavPage::Plugins => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("render_manager_ui").show(ui, |ui| {
                     crate::aola_plugins::render_manager_ui(ui);
                 });
             }
@@ -926,7 +1122,7 @@ pub fn control_panel(
                 crate::aola_plugins::render_plugin_tab(&pid, ui);
             }
             NavPage::Tools => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("show_tools_page").show(ui, |ui| {
                     show_tools_page(ui, events);
                 });
             }
@@ -1260,6 +1456,8 @@ fn show_graphics_page(
                     .add_filter("图片文件", &["png", "jpg", "jpeg"])
                     .pick_file()
             {
+                BG_ERR.with_borrow_mut(|e| *e = None);
+                BG_TEX.with_borrow_mut(|c| *c = None);
                 theme.background_path = Some(path.display().to_string());
                 theme_changed = true;
             }
@@ -1338,7 +1536,7 @@ fn show_graphics_page(
 
     ui.add_space(10.0);
     glass_card(ui).show(ui, |ui| {
-        let snap = ruffle_core::aola_telemetry::snapshot();
+        let snap = crate::perf::display_snapshot();
         ui.horizontal_wrapped(|ui| {
             ui.strong("性能与内存遥测");
             ui.weak(format!(

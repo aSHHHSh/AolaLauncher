@@ -126,9 +126,6 @@ impl RuffleGui {
                 .show(&locale, egui_ui, &mut self.dialogs, player.as_deref_mut());
         }
 
-        crate::insight_panel::show(egui_ctx);
-
-        crate::insight_panel::show(egui_ctx);
         self.dialogs.show(&locale, egui_ctx, player.as_deref_mut());
 
         if let Some(player) = player {

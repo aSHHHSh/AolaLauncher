@@ -627,7 +627,7 @@ pub fn show_perf_overlay(ctx: &egui::Context, window: &Window) {
     if !enabled() || !perf_overlay_enabled() {
         return;
     }
-    let tel = ruffle_core::aola_telemetry::snapshot();
+    let tel = crate::perf::display_snapshot();
     let mot = ruffle_core::aola_motion_interp::perf_snapshot();
     let eff_fps = LAST_EFFECTIVE_RENDER_FPS.get();
     let target_str = if eff_fps == 0 {

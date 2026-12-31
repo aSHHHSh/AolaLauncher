@@ -562,10 +562,6 @@ impl GuiController {
                 return;
             }
             if let Some(events) = panel_events {
-                let mut visuals = egui::Visuals::dark();
-                visuals.panel_fill = egui::Color32::from_rgb(17, 27, 28);
-                visuals.selection.bg_fill = egui::Color32::from_rgb(18, 93, 79);
-                ui.ctx().set_visuals(visuals);
                 crate::insight_panel::control_panel(ui, events, &self.gui.preferences, self.descriptors.backend);
                 return;
             }

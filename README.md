@@ -1,10 +1,44 @@
-# 星启 · AolaLauncher（奥拉星登录器）
+# 星启 · 奥拉星登录器 性能优化版
 
-> 本登录器为非官方开源工具，与百田无关，仅供个人学习与兼容性研究，请勿商用或用于作弊。
+我想给刚入坑和久别回归的小奥拉，做一个更稳定、更好用的登录器。希望大家进游戏、翻背包、切换亚比、打完一场战斗，都能少等一会儿，少遇到几次卡顿。
 
-## 下载与使用（电脑端 v0.6 / 安卓端 v0.1）
+## 感谢
 
-前往 [Releases](https://github.com/LXE-nn/AolaLauncher/releases) 下载最新 **0.6.0** 双端安装包：
+感谢 **以墨之名**，感谢 **晚安**，感谢 **村村**。你们分享的开荒攻略帮我少走了很多弯路。我也想用自己会做的事，帮下一位小奥拉顺利出发。
+
+特别感谢原作者 [**LXE-nn**](https://github.com/LXE-nn) 开源 [星启 · AolaLauncher](https://github.com/LXE-nn/AolaLauncher)，让我们能站在已有工作的基础上继续改进。也感谢 [Ruffle](https://github.com/ruffle-rs/ruffle) 的开发者和所有贡献者。
+
+## 这个版本改了什么
+
+本仓库从 [星启 v0.6.0 的源码](https://github.com/LXE-nn/AolaLauncher/tree/b2c7e30ca3ad5cc64b0337c4440d465ca32d3914) 分支维护。当前优化集中在 **Windows 桌面端**，安卓代码沿用上游版本。这里是独立的社区项目，与百田无关，也不是 MyPro 官方源码。
+
+| 位置 | 改动 |
+| --- | --- |
+| F1 控制面板 | 新增运行概览，按运行、对战、工具分组。小窗口可以滚动选择扩展页。 |
+| 游戏渲染 | 将绘制时间计入每帧预算。卡顿后重新安排下一帧，避免集中补画。显示目标与游戏逻辑分开。 |
+| 画面与输入 | 菜单和画面使用相同的物理像素边界。按实际渲染尺寸换算点击位置与输入法候选框位置。 |
+| 图片和内存 | 减少 RGBA 转换中的临时副本。动态战斗背景逐帧上传成功后释放对应的 CPU 像素，保留纹理供下次播放。 |
+| 对战头像 | 读盘、下载、缩放放到后台，最多同时处理 4 项。缓存最多保留 160 张纹理，优先淘汰最久没用的头像。 |
+
+### 怎么记录卡顿
+
+1. 在 **F1 → 运行概览** 或顶部 **帧率** 菜单点 **记录 15 秒游戏性能**。
+2. 切回游戏，预热 2 秒后重复容易卡顿的操作。尽量使用相同的窗口尺寸、场景和画质，分别记录首次加载与缓存后的表现。
+3. 回到同一位置点 **复制性能结果**。P99 帧间隔越高，慢帧耗时越长。私有内存按秒采样，可能漏掉很短的峰值。游戏主窗口的画面提交频率和游戏逻辑帧率是两个指标。
+
+手动结果只在本次运行中保留。反馈时请附版本、显示缩放、帧率设置、复现步骤和采样数字，去掉账号、凭据和个人路径。离线测试无法代替实际对战与长时间运行的验证。
+
+### 获取和维护
+
+当前开发版以 [本仓库 main 分支](https://github.com/aSHHHSh/AolaLauncher) 的源码为准，可按下方[构建说明](#从源码构建)编译。桌面版已包含整合后的 Ruffle 源码，改动同名模块时请同步更新 `AolaLauncher/desktop/` 中的对应副本。许可和原作者的版本记录保留在下方。
+
+> 本登录器为非官方开源工具，仅供个人学习与兼容性研究，请勿商用或用于作弊。
+
+---
+
+## 上游版本的下载与使用（电脑端 v0.6 / 安卓端 v0.1）
+
+以下 [LXE-nn 发布的安装包](https://github.com/LXE-nn/AolaLauncher/releases) 对应上游 **0.6.0**，不包含本分支的性能改动。
 
 ### Windows 电脑端（v0.6）
 下载 XingQi-AolaLauncher-v0.6.0-win64.zip 解压后：
@@ -105,14 +139,14 @@
 | `AolaLauncher/src/` | 启动器（Rust）：获取入口 SWF、拉起播放器、交接登录会话 |
 | `AolaLauncher/login/` | 登录窗（C# + WebView2），产物 `aola-login.exe` |
 | `AolaLauncher/workshop/` | 独立「改模工坊」（C# + WebView2），产物 `xingqi-workshop.exe` |
-| `AolaLauncher/desktop/` | 构建时注入 Ruffle 的补丁、控制面板、插件与战斗演出模块 |
+| `AolaLauncher/desktop/` | 桌面模块的补丁副本和旧版集成脚本 |
 | `AolaLauncher/upstream/ruffle/` | 自维护的 Ruffle 分支，基线提交见 `ruffle-revision.txt` |
 | `AolaLauncher/packaging/` | 单文件 exe 打包脚本 |
 | `AolaLauncher/assets/` | 图标与资源 |
 
 ## 从源码构建
 
-需要 Rust 工具链、.NET Framework（`csc`），以及 `rc.exe` 或 `windres.exe`。
+建议用 PowerShell 7 和 Visual Studio 开发者终端。准备好 Rust、C/C++ 构建工具、Java 17 或更高版本、.NET Framework（`csc`）及 `rc.exe` 或 `windres.exe`。首次构建需要联网下载依赖。请在仓库根目录执行以下命令。
 
 ```powershell
 cd AolaLauncher
