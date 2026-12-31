@@ -41,6 +41,9 @@ pub fn f64_to_wrapping_u32(n: f64) -> u32 {
 /// The value will be wrapped in the range [-2^31, 2^31).
 pub fn f64_to_wrapping_i32(n: f64) -> i32 {
     cfg_select! {
+        // Android's ARM64 native bridge may report JSConv while trapping
+        // FJCVTZS. Keep the common case cheap without optional instructions.
+        all(target_arch = "aarch64", target_os = "android") => android_to_int32(n),
         target_arch = "aarch64" => {
             if std::arch::is_aarch64_feature_detected!("jsconv") {
                 // SAFETY: the `jsconv` target feature was just verified to be available above,
@@ -51,6 +54,15 @@ pub fn f64_to_wrapping_i32(n: f64) -> i32 {
             }
         }
         _ => f64_to_wrapping_i32_generic(n),
+    }
+}
+
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "android")))]
+fn android_to_int32(n: f64) -> i32 {
+    if (-2147483648.0..2147483648.0).contains(&n) {
+        n as i32
+    } else {
+        f64_to_wrapping_i32_generic(n)
     }
 }
 
@@ -118,6 +130,33 @@ mod test {
         assert_eq!(f64_to_wrapping_u32(f64::NAN), 0);
         assert_eq!(f64_to_wrapping_u32(f64::INFINITY), 0);
         assert_eq!(f64_to_wrapping_u32(f64::NEG_INFINITY), 0);
+    }
+
+    #[test]
+    fn android_scalar_matches_wrapping_conversion() {
+        for n in [
+            f64::NEG_INFINITY,
+            -8589934591.2,
+            -2147483649.0,
+            -2147483648.75,
+            -2147483648.0,
+            -32.9,
+            -0.0,
+            0.9,
+            2147483647.9,
+            2147483648.0,
+            4294967296.0,
+            4294967333.9,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(
+                super::android_to_int32(n),
+                super::f64_to_wrapping_i32_generic(n),
+                "{n}"
+            );
+        }
     }
 
     #[test]

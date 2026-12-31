@@ -32,4 +32,7 @@ function Copy-EngineSources([string]$Source, [string]$Destination) {
 $stage = Join-Path $PSScriptRoot ('target/src-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
 Copy-EngineSources $common $stage
 Copy-EngineSources $overlay $stage
+# asc 在编译时嵌入 asc.jar 的绝对路径。新副本必须刷新该构建依赖，
+# 否则复用 Cargo 缓存时可能仍引用上一次已清理的临时目录。
+[IO.File]::SetLastWriteTimeUtc("$stage/tools/asc/src/lib.rs", [DateTime]::UtcNow)
 $stage
