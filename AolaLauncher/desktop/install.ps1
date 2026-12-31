@@ -301,7 +301,7 @@ $anchor = '            if let Err(e) = sender.borrow().try_send(data) {'
 Add-Integration 'core/src/socket.rs' $anchor ('            tracing::info!(target: "aola_transport", "enqueue handle={:?} bytes={}", handle, data.len());
 ' + $anchor)
 Add-Integration 'desktop/src/custom_event.rs' '    CloseFile,' "    AolaLogin(ContentDescriptor, Box<LaunchOptions>, crate::login_bridge::Session),`n    CloseFile,"
-Add-Integration 'desktop/src/app.rs' '            (Some(main_window), RuffleEvent::Open(desc, options)) => {' "            (Some(main_window), RuffleEvent::AolaLogin(desc, options, session)) => {`n                crate::login_bridge::accept(session);`n                main_window.gui.create_movie(&mut main_window.player, *options, desc);`n            }`n`n            (Some(main_window), RuffleEvent::Open(desc, options)) => {"
+Add-Integration 'desktop/src/app.rs' '            (Some(main_window), RuffleEvent::Open(desc, options)) => {' "            (Some(main_window), RuffleEvent::AolaLogin(desc, options, session)) => {`n                crate::login_bridge::accept(session);`n                main_window.begin_movie_load();`n                main_window.gui.create_movie(&mut main_window.player, *options, desc);`n            }`n`n            (Some(main_window), RuffleEvent::Open(desc, options)) => {"
 Add-Integration 'desktop/src/backends/external_interface.rs' '    pub spoof_url: Option<Url>,' "    pub spoof_url: Option<Url>,`n    pub aola: crate::login_bridge::LoginBridge,"
 Add-Integration 'desktop/src/player.rs' '                spoof_url: opt.player.spoof_url.clone(),' "                spoof_url: opt.player.spoof_url.clone(),`n                aola: crate::login_bridge::LoginBridge {`n                    event_loop: event_loop.clone(),`n                    movie: content_descriptor.clone(),`n                    options: opt.as_ref().clone(),`n                    busy: Default::default(),`n                },"
 . "$PSScriptRoot/install-control-panel.ps1"
@@ -322,6 +322,7 @@ Add-Integration 'desktop/src/gui/controller.rs' '        self.render_window(play
 foreach ($check in @(
     @('core/src/lib.rs','pub mod aola_motion_interp;'),
     @('desktop/src/app.rs','fn advance_player('),
+    @('desktop/src/app.rs','fn logic_step('),
     @('core/src/player.rs','pub fn set_local_playback_rate('),
     @('core/src/display_object.rs','aola_motion_interp::resolve_render_transform'),
     @('core/src/context.rs','pub script_clock:')

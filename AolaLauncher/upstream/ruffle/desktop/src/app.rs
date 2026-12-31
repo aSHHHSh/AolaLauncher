@@ -48,12 +48,29 @@ struct MainWindow {
     preferred_height: Option<f64>,
     start_fullscreen: bool,
     loaded: LoadingState,
-    time: Instant,
+    last_logic_tick: Option<Instant>,
     next_frame_time: Option<Instant>,
     next_render_time: Instant,
     redraw_pending: bool,
     movie_render_due: bool,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
+}
+
+// The display clock may wake us more often than Flash. A redraw must not
+// service timers, audio sync, or scripts early. Only a playback-rate change
+// explicitly settles a partial interval at the old rate.
+fn logic_step(
+    last: Instant,
+    now: Instant,
+    wait: Duration,
+    rate: f64,
+    force: bool,
+) -> Option<FloatDuration> {
+    let elapsed = now.saturating_duration_since(last);
+    if elapsed.is_zero() || (!force && elapsed < wait.div_f64(rate)) {
+        return None;
+    }
+    Some(FloatDuration::from_millis(elapsed.as_secs_f64() * 1000.0 * rate))
 }
 
 // Anchor to frame start so rendering and waiting for VSync consume the same budget.
@@ -87,16 +104,33 @@ fn plan_redraw(
 }
 
 impl MainWindow {
-    /// Both event paths consume the same elapsed interval exactly once.
-    fn advance_player(player: &mut ruffle_core::Player, last: &mut Instant, now: Instant) -> Instant {
-        let dt = now.saturating_duration_since(*last);
+    fn advance_player(
+        player: &mut ruffle_core::Player,
+        last: &mut Option<Instant>,
+        now: Instant,
+        force: bool,
+    ) -> Option<Instant> {
         let rate = crate::aola_window::speed_multiplier();
         player.set_local_playback_rate(rate);
-        if !dt.is_zero() {
-            *last = now;
-            player.tick(FloatDuration::from_millis(dt.as_secs_f64() * 1000.0 * rate));
+        if !player.is_playing() {
+            *last = None;
+            return None;
         }
-        now + player.time_til_next_frame().div_f64(rate)
+        let anchor = last.get_or_insert(now);
+        if let Some(dt) = logic_step(*anchor, now, player.time_til_next_frame(), rate, force) {
+            *anchor = now;
+            player.tick(dt);
+        }
+        // Keep the absolute deadline when servicing an early display event.
+        // Ruffle includes the earliest pending script timer in this duration.
+        Some(*anchor + player.time_til_next_frame().div_f64(rate))
+    }
+
+    fn begin_movie_load(&mut self) {
+        self.loaded = LoadingState::Loading;
+        self.last_logic_tick = None;
+        self.next_frame_time = None;
+        self.next_render_time = Instant::now();
     }
 
     pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
@@ -137,12 +171,12 @@ impl MainWindow {
                 );
                 let mut player_guard = self.player.get();
                 let started = Instant::now();
-                // Atomically advance logic up to the exact present instant before sampling
-                // interpolation alpha so extra_ms can NEVER overshoot across a logic boundary.
                 if matches!(self.loaded, LoadingState::Loaded)
                     && let Some(player) = player_guard.as_deref_mut()
                 {
-                    self.next_frame_time = Some(Self::advance_player(player, &mut self.time, started));
+                    self.next_frame_time = Self::advance_player(
+                        player, &mut self.last_logic_tick, started, false,
+                    );
                 }
                 // Background UI repaints must not bypass the movie's frame cap.
                 // Foreground input can still present a dirty frame immediately.
@@ -150,8 +184,14 @@ impl MainWindow {
                     || ((self.focused || effective_fps == 0 || started >= self.next_render_time)
                         && player_guard.as_ref().is_some_and(|p| p.needs_render()));
                 if should_render_movie && let Some(player) = player_guard.as_deref_mut() {
+                    // Interpolate the unconsumed fraction for display only. The next
+                    // logic step still owns that time, including on a speed change.
+                    let extra_ms = self.last_logic_tick.map_or(0.0, |last| {
+                        started.saturating_duration_since(last).as_secs_f64()
+                            * 1000.0 * crate::aola_window::speed_multiplier()
+                    });
                     ruffle_core::aola_motion_interp::set_render_virtual_time_ms(
-                        player.virtual_time_ms(),
+                        player.virtual_time_ms() + extra_ms,
                     );
                     let alpha = if effective_fps == 0
                         || crate::aola_window::motion_interp_mode() == 0
@@ -159,7 +199,7 @@ impl MainWindow {
                     {
                         1.0
                     } else {
-                        player.interpolation_alpha()
+                        player.interpolation_alpha_with_extra_ms(extra_ms)
                     };
                     ruffle_core::aola_motion_interp::set_render_alpha(alpha);
                     let t0 = Instant::now();
@@ -268,6 +308,7 @@ impl MainWindow {
             }
             WindowEvent::DroppedFile(file) => {
                 if let Some(content_descriptor) = ContentDescriptor::new_local(&file, None) {
+                    self.begin_movie_load();
                     self.gui.create_movie(
                         &mut self.player,
                         LaunchOptions::from(&self.preferences),
@@ -608,8 +649,11 @@ impl MainWindow {
         // and display render scheduler (user display FPS + engine-level motion interpolation).
         let now = Instant::now();
         let (next_logic_time, dirty, playing) = if let Some(mut player) = self.player.get() {
-            let next = matches!(self.loaded, LoadingState::Loaded)
-                .then(|| Self::advance_player(&mut player, &mut self.time, now));
+            let next = if matches!(self.loaded, LoadingState::Loaded) {
+                Self::advance_player(&mut player, &mut self.last_logic_tick, now, false)
+            } else {
+                None
+            };
             (next, player.needs_render(), player.is_playing())
         } else {
             (None, false, false)
@@ -868,7 +912,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                 ime_composing: false,
                 last_key_text: None,
                 modifiers: Modifiers::default(),
-                time: Instant::now(),
+                last_logic_tick: None,
                 next_frame_time: None,
                 next_render_time: Instant::now(),
                 redraw_pending: false,
@@ -1015,7 +1059,9 @@ impl ApplicationHandler<RuffleEvent> for App {
                 if matches!(main_window.loaded, LoadingState::Loaded)
                     && let Some(mut player) = main_window.player.get()
                 {
-                    MainWindow::advance_player(&mut player, &mut main_window.time, Instant::now());
+                    MainWindow::advance_player(
+                        &mut player, &mut main_window.last_logic_tick, Instant::now(), true,
+                    );
                     crate::aola_window::set_speed_percent(pct);
                     player.set_local_playback_rate(crate::aola_window::speed_multiplier());
                 } else {
@@ -1037,10 +1083,12 @@ impl ApplicationHandler<RuffleEvent> for App {
 
             (Some(main_window), RuffleEvent::AolaLogin(desc, options, session)) => {
                 crate::login_bridge::accept(session);
+                main_window.begin_movie_load();
                 main_window.gui.create_movie(&mut main_window.player, *options, desc);
             }
 
             (Some(main_window), RuffleEvent::Open(desc, options)) => {
+                main_window.begin_movie_load();
                 main_window
                     .gui
                     .create_movie(&mut main_window.player, *options, desc);
@@ -1277,6 +1325,63 @@ enum LoadingState {
     Loading,
     WaitingForResize,
     Loaded,
+}
+
+#[cfg(test)]
+mod logic_pacing_tests {
+    use super::{Duration, Instant, logic_step};
+
+    #[test]
+    fn display_wakeups_never_create_extra_logic_steps() {
+        let start = Instant::now();
+        for hz in [30, 60, 90, 120, 144, 240] {
+            // Merge 25 Hz movie deadlines with a faster 10 ms script timer,
+            // independent redraws and the second event path at the same time.
+            let mut events = (1..=hz)
+                .map(|k| Duration::from_secs_f64(f64::from(k) / f64::from(hz)))
+                .chain((1..=100).map(|k| Duration::from_millis(10 * k)))
+                .chain((1..=25).map(|k| Duration::from_millis(40 * k)))
+                .collect::<Vec<_>>();
+            events.sort_unstable();
+            let mut last = start;
+            let mut calls = 0;
+            let mut elapsed = 0.0;
+            for offset in events {
+                let now = start + offset;
+                if let Some(dt) = logic_step(last, now, Duration::from_millis(10), 1.0, false) {
+                    calls += 1;
+                    elapsed += dt.as_millis();
+                    last = now;
+                }
+            }
+            assert_eq!(calls, 100, "{hz} Hz");
+            assert_eq!(elapsed, 1000.0, "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn partial_step_is_settled_only_at_an_explicit_speed_change() {
+        let t = Instant::now();
+        let ms = |n| Duration::from_millis(n);
+        assert!(logic_step(t, t, ms(0), 1.0, true).is_none());
+        assert!(logic_step(t, t + ms(12), ms(40), 1.0, false).is_none());
+        let before = logic_step(t, t + ms(12), ms(40), 1.0, true).unwrap();
+        let last = t + ms(12);
+        assert!(logic_step(last, t + ms(25), ms(28), 2.0, false).is_none());
+        let after = logic_step(last, t + ms(26), ms(28), 2.0, false).unwrap();
+        assert_eq!(before.as_millis() + after.as_millis(), 40.0);
+    }
+
+    #[test]
+    fn a_stall_consumes_elapsed_time_once_without_rounding_to_display_frames() {
+        let t = Instant::now();
+        let wait = Duration::from_millis(40);
+        let now = t + Duration::from_micros(91_250);
+        let step = logic_step(t, now, wait, 0.5, false).unwrap();
+        assert_eq!(step.as_millis(), 45.625);
+        assert!(logic_step(now, now, wait, 0.5, false).is_none());
+        assert!(logic_step(now, t, wait, 0.5, true).is_none());
+    }
 }
 
 #[cfg(test)]
