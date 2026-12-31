@@ -1014,7 +1014,7 @@ pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 fn encode_circular_lossless2(png_bytes: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
         .ok()?
-        .to_rgba8();
+        .into_rgba8();
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 || w > 2048 || h > 2048 {
         return None;
@@ -1022,8 +1022,8 @@ fn encode_circular_lossless2(png_bytes: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     let radius = (w.min(h) as f32) * 0.485;
-    let raw = img.as_raw();
-    let mut argb = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    // Read a whole RGBA pixel before reusing its four bytes for premultiplied ARGB.
+    let mut argb = img.into_raw();
     for y in 0..h {
         let dy = (y as f32 + 0.5) - cy;
         let dy2 = dy * dy;
@@ -1032,17 +1032,14 @@ fn encode_circular_lossless2(png_bytes: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
             let dist = (dx * dx + dy2).sqrt();
             let mask = ((radius + 0.75 - dist) / 1.5).clamp(0.0, 1.0);
             let idx = ((y * w + x) as usize) * 4;
-            let r = raw[idx] as u32;
-            let g = raw[idx + 1] as u32;
-            let b = raw[idx + 2] as u32;
-            let a = ((raw[idx + 3] as f32) * mask).round() as u32;
+            let r = argb[idx] as u32;
+            let g = argb[idx + 1] as u32;
+            let b = argb[idx + 2] as u32;
+            let a = ((argb[idx + 3] as f32) * mask).round() as u32;
             let pr = ((r * a + 127) / 255) as u8;
             let pg = ((g * a + 127) / 255) as u8;
             let pb = ((b * a + 127) / 255) as u8;
-            argb.push(a as u8);
-            argb.push(pr);
-            argb.push(pg);
-            argb.push(pb);
+            argb[idx..idx + 4].copy_from_slice(&[a as u8, pr, pg, pb]);
         }
     }
     let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());

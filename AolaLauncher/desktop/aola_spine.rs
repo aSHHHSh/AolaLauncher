@@ -647,7 +647,7 @@ fn parse_mesh_vertices(raw_verts: &[f32], vertex_count: usize, bone_count: usize
 fn decode_png_premul(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
         .ok()?
-        .to_rgba8();
+        .into_rgba8();
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return None;
@@ -675,7 +675,7 @@ impl SpineAsset {
         let (w, h) = crate::aola_h5_pet::parse_png_dimensions(png)?;
         if w > 2048 || h > 2048 { return None; }
         let source = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
-        let mut square = source.resize_to_fill(192, 192, image::imageops::FilterType::Triangle).to_rgba8();
+        let mut square = source.resize_to_fill(192, 192, image::imageops::FilterType::Triangle).into_rgba8();
         for (x, y, pixel) in square.enumerate_pixels_mut() {
             let dx = x as f32 + 0.5 - 96.0;
             let dy = y as f32 + 0.5 - 96.0;

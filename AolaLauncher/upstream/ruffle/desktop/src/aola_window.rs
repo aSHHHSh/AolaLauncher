@@ -391,41 +391,42 @@ pub fn set_perf_overlay_enabled(enabled: bool) {
     save_prefs();
 }
 
+// Native cadence and caps at or below the monitor floor do not need a display query.
+fn effective_render_fps(
+    target: u16,
+    vsync: bool,
+    focused: bool,
+    background_cap: u16,
+    refresh_millihertz: impl FnOnce() -> Option<u32>,
+) -> u16 {
+    const MIN_HZ: u16 = 30;
+    let cap = if focused { 0 } else { background_cap };
+    if target == 0 {
+        return cap;
+    }
+    // FOLLOW_MONITOR_FPS exceeds every supported refresh rate, so the cap can go first.
+    let requested = if cap == 0 { target } else { target.min(cap) };
+    if requested <= MIN_HZ || (!vsync && target != FOLLOW_MONITOR_FPS) {
+        return requested;
+    }
+    let monitor_hz = refresh_millihertz()
+        .map(|mhz| ((mhz + 500) / 1000).clamp(u32::from(MIN_HZ), 240) as u16)
+        .unwrap_or(60);
+    requested.min(monitor_hz)
+}
+
 /// Resolves the active display render FPS target (`0` = native SWF render cadence).
 pub fn resolve_effective_render_fps(window: &Window, focused: bool, minimized: bool) -> u16 {
     if minimized {
         LAST_EFFECTIVE_RENDER_FPS.set(0);
         return 0;
     }
-    let monitor_hz = window
-        .current_monitor()
-        .or_else(|| window.primary_monitor())
-        .and_then(|m| m.refresh_rate_millihertz())
-        .map(|mhz| ((mhz + 500) / 1000).clamp(30, 240) as u16)
-        .unwrap_or(60);
-    let fg_setting = target_fps();
-    let mut fg_fps = if fg_setting == FOLLOW_MONITOR_FPS {
-        monitor_hz
-    } else {
-        fg_setting
-    };
-    // When VSync (Fifo) is enabled, targeting higher than monitor refresh causes
-    // swapchain backpressure stalls (25ms judder); clamp cleanly to monitor_hz.
-    if vsync_enabled() && fg_fps > monitor_hz {
-        fg_fps = monitor_hz;
-    }
-    let effective = if !focused {
-        let cap = bg_fps_cap();
-        if cap == 0 {
-            fg_fps
-        } else if fg_fps == 0 {
-            cap
-        } else {
-            fg_fps.min(cap)
-        }
-    } else {
-        fg_fps
-    };
+    let effective = effective_render_fps(target_fps(), vsync_enabled(), focused, bg_fps_cap(), || {
+        window
+            .current_monitor()
+            .or_else(|| window.primary_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+    });
     LAST_EFFECTIVE_RENDER_FPS.set(effective);
     effective
 }
@@ -548,6 +549,7 @@ pub fn show_fps_menu(ui: &mut egui::Ui, events: &EventLoopProxy<RuffleEvent>) {
         if ui.checkbox(&mut perf_ov, "性能监视器").changed() {
             set_perf_overlay_enabled(perf_ov);
         }
+        crate::perf::show_sample_menu(ui);
     });
 }
 
@@ -851,4 +853,57 @@ pub fn apply_scale(window: &Window, scale: u16, menu_height: f64) -> Option<Phys
     let size = centered_size(window, menu_height);
     let _ = window.request_inner_size(size);
     Some(size)
+}
+
+#[cfg(test)]
+mod render_fps_tests {
+    use super::*;
+
+    fn check_profile(target: u16, vsync: bool, focused: bool, cap: u16) {
+        let eager = |hz: u16| {
+            let mut fps = if target == FOLLOW_MONITOR_FPS { hz } else { target };
+            if vsync {
+                fps = fps.min(hz);
+            }
+            if !focused && cap != 0 {
+                fps = if fps == 0 { cap } else { fps.min(cap) };
+            }
+            fps
+        };
+        let needs_hz = eager(30) != eager(240);
+        for (mhz, hz) in [
+            (None, 60),
+            (Some(24_000), 30),
+            (Some(30_000), 30),
+            (Some(59_499), 59),
+            (Some(59_500), 60),
+            (Some(90_000), 90),
+            (Some(144_000), 144),
+            (Some(360_000), 240),
+        ] {
+            let mut calls = 0u8;
+            let fps = effective_render_fps(target, vsync, focused, cap, || {
+                calls += 1;
+                mhz
+            });
+            assert_eq!(
+                (fps, calls),
+                (eager(hz), u8::from(needs_hz)),
+                "target={target} cap={cap} focused={focused} vsync={vsync} mhz={mhz:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_eager_policy_and_only_queries_when_hz_matters() {
+        for (target, _) in FPS_PRESETS {
+            for (cap, _) in BG_FPS_PRESETS {
+                for focused in [false, true] {
+                    for vsync in [false, true] {
+                        check_profile(target, vsync, focused, cap);
+                    }
+                }
+            }
+        }
+    }
 }

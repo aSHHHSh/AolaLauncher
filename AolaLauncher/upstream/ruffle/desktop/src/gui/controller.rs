@@ -625,7 +625,9 @@ impl GuiController {
 
         self.window.pre_present_notify();
         self.descriptors.queue.present(surface_texture);
-        crate::perf::presented(&self.window);
+        if panel_events.is_none() && !self.appearance_window {
+            crate::perf::presented(&self.window);
+        }
         #[cfg(feature = "tracy")]
         tracing_tracy::client::frame_mark();
         #[cfg(feature = "tracy_images")]

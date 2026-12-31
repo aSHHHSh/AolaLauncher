@@ -230,7 +230,7 @@ Add-Integration 'desktop/src/main.rs' 'mod login_bridge;' "mod login_bridge;`nmo
 Copy-Item -LiteralPath "$root/src/recording.rs" -Destination "$upstream/desktop/src"
 Add-Integration 'desktop/src/main.rs' 'mod recording;' "mod recording;`nmod perf;"
 Add-Integration 'desktop/src/app.rs' '                main_window.on_metadata(swf_header)' "                crate::perf::metadata();`n                main_window.on_metadata(swf_header)"
-Add-Integration 'desktop/src/gui/controller.rs' '        self.descriptors.queue.present(surface_texture);' "        self.descriptors.queue.present(surface_texture);`n        crate::perf::presented(&self.window);"
+Add-Integration 'desktop/src/gui/controller.rs' '        self.descriptors.queue.present(surface_texture);' "        self.descriptors.queue.present(surface_texture);`n        if panel_events.is_none() && !self.appearance_window {`n            crate::perf::presented(&self.window);`n        }"
 Copy-Item -LiteralPath "$PSScriptRoot/perf.rs" -Destination "$upstream/desktop/src"
 $patch = Join-Path $PSScriptRoot 'navigator.patch'
 $navigatorFile = Join-Path $upstream 'frontend-utils/src/backends/navigator.rs'

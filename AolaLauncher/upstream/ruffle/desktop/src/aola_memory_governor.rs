@@ -108,6 +108,18 @@ unsafe extern "C" {
     fn mi_collect(force: bool);
 }
 
+/// Private commit size for an explicit benchmark. Never trim or reclaim here.
+pub fn sample_private_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        win_mem::process_memory_info().map_or(0, |(_, private, _)| private)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 #[cfg(windows)]
 mod win_mem {
     use std::ffi::c_void;

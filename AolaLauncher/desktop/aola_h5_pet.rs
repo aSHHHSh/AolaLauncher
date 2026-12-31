@@ -307,11 +307,77 @@ static FRAME_BMD_DECODE_COUNT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 static FRAME_SPINE_RENDER_US: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static FRAME_BMD_DRAW_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FRAME_BMD_DRAW_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static FRAME_MC_SKIP_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FRAME_MC_SKIP_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static FRAME_AVM2_CALLS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static FRAME_ENTER_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FRAME_CONSTRUCT_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FRAME_SCRIPTS_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FRAME_INNER_GOTO_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FRAME_INNER_GOTO_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static FRAME_ORPHAN_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[inline]
+pub fn record_frame_phases(enter_us: u64, construct_us: u64, scripts_us: u64, orphans: usize) {
+    FRAME_ENTER_US.store(enter_us, std::sync::atomic::Ordering::Relaxed);
+    FRAME_CONSTRUCT_US.store(construct_us, std::sync::atomic::Ordering::Relaxed);
+    FRAME_SCRIPTS_US.store(scripts_us, std::sync::atomic::Ordering::Relaxed);
+    FRAME_ORPHAN_COUNT.store(orphans.min(u32::MAX as usize) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn record_inner_goto_us(us: u64) {
+    FRAME_INNER_GOTO_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    FRAME_INNER_GOTO_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn take_frame_phase_breakdown() -> (u64, u64, u64, u64, u32, u32) {
+    let e = FRAME_ENTER_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let c = FRAME_CONSTRUCT_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let s = FRAME_SCRIPTS_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let g = FRAME_INNER_GOTO_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let gc = FRAME_INNER_GOTO_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let o = FRAME_ORPHAN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    (e, c, s, g, gc, o)
+}
 
 #[inline]
 pub fn record_bmd_decode_us(us: u64) {
     FRAME_BMD_DECODE_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
     FRAME_BMD_DECODE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn record_bmd_draw_us(us: u64) {
+    FRAME_BMD_DRAW_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    FRAME_BMD_DRAW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn record_mc_skip_us(us: u64, skipped: bool) {
+    FRAME_MC_SKIP_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    if skipped {
+        FRAME_MC_SKIP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_avm2_call() {
+    FRAME_AVM2_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[inline]
@@ -325,6 +391,16 @@ pub fn take_frame_perf_counters() -> (u64, u32, u64) {
     let bmd_cnt = FRAME_BMD_DECODE_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
     let spine_us = FRAME_SPINE_RENDER_US.swap(0, std::sync::atomic::Ordering::Relaxed);
     (bmd_us, bmd_cnt, spine_us)
+}
+
+#[inline]
+pub fn take_frame_avm2_breakdown() -> (u64, u32, u64, u32, u32) {
+    let draw_us = FRAME_BMD_DRAW_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let draw_cnt = FRAME_BMD_DRAW_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let mc_us = FRAME_MC_SKIP_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let mc_cnt = FRAME_MC_SKIP_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let calls = FRAME_AVM2_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (draw_us, draw_cnt, mc_us, mc_cnt, calls)
 }
 
 /// Extracts the numeric pet ID from a plain warehouse/pokedex `peticon` SWF URL, e.g.:
@@ -938,7 +1014,7 @@ pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 fn encode_circular_lossless2(png_bytes: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
         .ok()?
-        .to_rgba8();
+        .into_rgba8();
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 || w > 2048 || h > 2048 {
         return None;
@@ -946,8 +1022,8 @@ fn encode_circular_lossless2(png_bytes: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.5;
     let radius = (w.min(h) as f32) * 0.485;
-    let raw = img.as_raw();
-    let mut argb = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    // Read a whole RGBA pixel before reusing its four bytes for premultiplied ARGB.
+    let mut argb = img.into_raw();
     for y in 0..h {
         let dy = (y as f32 + 0.5) - cy;
         let dy2 = dy * dy;
@@ -956,17 +1032,14 @@ fn encode_circular_lossless2(png_bytes: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
             let dist = (dx * dx + dy2).sqrt();
             let mask = ((radius + 0.75 - dist) / 1.5).clamp(0.0, 1.0);
             let idx = ((y * w + x) as usize) * 4;
-            let r = raw[idx] as u32;
-            let g = raw[idx + 1] as u32;
-            let b = raw[idx + 2] as u32;
-            let a = ((raw[idx + 3] as f32) * mask).round() as u32;
+            let r = argb[idx] as u32;
+            let g = argb[idx + 1] as u32;
+            let b = argb[idx + 2] as u32;
+            let a = ((argb[idx + 3] as f32) * mask).round() as u32;
             let pr = ((r * a + 127) / 255) as u8;
             let pg = ((g * a + 127) / 255) as u8;
             let pb = ((b * a + 127) / 255) as u8;
-            argb.push(a as u8);
-            argb.push(pr);
-            argb.push(pg);
-            argb.push(pb);
+            argb[idx..idx + 4].copy_from_slice(&[a as u8, pr, pg, pb]);
         }
     }
     let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());

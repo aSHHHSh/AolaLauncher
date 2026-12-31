@@ -35,7 +35,11 @@ try {
 }
 $env:AOLA_ICON_RES = Join-Path $PSScriptRoot 'target/aola-icon.res'
 $env:AOLA_SKIP_WINRES = '1'
-& "$PSScriptRoot/desktop/install.ps1"
+# This source distribution already contains the integrated player. Reapplying the
+# legacy text substitutions can fail or overwrite the newer in-tree modules.
+if (!(Test-Path -LiteralPath "$ruffle/core/src/aola_battle_bg.rs")) {
+    & "$PSScriptRoot/desktop/install.ps1"
+}
 $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target'
 Invoke-Checked cargo @('test','--locked')
 $profileArgs = @()

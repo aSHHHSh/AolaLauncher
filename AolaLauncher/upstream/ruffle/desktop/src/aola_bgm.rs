@@ -254,6 +254,18 @@ pub fn clear_path() {
     }
 }
 
+fn should_play_bgm(
+    config: &BgmConfig,
+    previewing: bool,
+    in_battle: bool,
+    is_file: impl FnOnce(&std::path::Path) -> bool,
+) -> bool {
+    // Avoid filesystem access on the event loop when no playback is requested.
+    (previewing || (config.enabled && (config.mode == 1 || in_battle)))
+        && !config.path.trim().is_empty()
+        && is_file(std::path::Path::new(&config.path))
+}
+
 /// Called from `app.rs::about_to_wait` to sync playback with battle state & volume.
 pub fn tick(player: &crate::player::PlayerController, previous_volume: f32) {
     let in_battle = ruffle_core::aola_telemetry::is_in_battle();
@@ -265,10 +277,12 @@ pub fn tick(player: &crate::player::PlayerController, previous_volume: f32) {
         };
         ensure_loaded_locked(&mut st);
 
-        let has_file = !st.config.path.trim().is_empty()
-            && std::path::Path::new(&st.config.path).is_file();
-        let should_play = has_file
-            && (st.previewing || (st.config.enabled && (st.config.mode == 1 || in_battle)));
+        let should_play = should_play_bgm(
+            &st.config,
+            st.previewing,
+            in_battle,
+            std::path::Path::is_file,
+        );
 
         let cmd = if should_play {
             if !st.playing_active || st.active_path != st.config.path {
@@ -324,5 +338,46 @@ pub fn tick(player: &crate::player::PlayerController, previous_volume: f32) {
 pub fn shutdown() {
     if let Some(tx) = WORKER.get() {
         let _ = tx.send(WorkerCmd::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod bgm_gate_tests {
+    use super::*;
+
+    fn check_playback(enabled: bool, mode: u8, previewing: bool, in_battle: bool) {
+        let requested = previewing || (enabled && (mode == 1 || in_battle));
+        for path in ["", "  ", "track.mp3"] {
+            let config = BgmConfig {
+                enabled,
+                mode,
+                path: path.to_owned(),
+                ..BgmConfig::default()
+            };
+            for exists in [false, true] {
+                let mut calls = 0u8;
+                let play = should_play_bgm(&config, previewing, in_battle, |p| {
+                    calls += 1;
+                    assert_eq!(p, std::path::Path::new(path));
+                    exists
+                });
+                let nonempty = !path.trim().is_empty();
+                assert_eq!(play, nonempty && exists && requested);
+                assert_eq!(calls, u8::from(nonempty && requested));
+            }
+        }
+    }
+
+    #[test]
+    fn matches_playback_policy_without_idle_file_probes() {
+        for enabled in [false, true] {
+            for mode in [0, 1] {
+                for previewing in [false, true] {
+                    for in_battle in [false, true] {
+                        check_playback(enabled, mode, previewing, in_battle);
+                    }
+                }
+            }
+        }
     }
 }

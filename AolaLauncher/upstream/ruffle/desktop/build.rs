@@ -46,7 +46,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         if target.contains("msvc") {
             println!("cargo:rustc-link-arg=/STACK:4000000");
         } else {
-            println!("cargo:rustc-link-arg=-Xlinker");
+            println!("cargo:rerun-if-env-changed=AOLA_DIRECT_LD");
+            if env::var_os("AOLA_DIRECT_LD").is_none() {
+                println!("cargo:rustc-link-arg=-Xlinker");
+            }
             println!("cargo:rustc-link-arg=--stack");
             println!("cargo:rustc-link-arg=4000000");
         }

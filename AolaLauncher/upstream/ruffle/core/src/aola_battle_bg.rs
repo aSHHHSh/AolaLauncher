@@ -47,7 +47,7 @@ impl Default for BgState {
 
 static ENABLED_FAST: AtomicBool = AtomicBool::new(false);
 static LOADED_CONFIG: AtomicBool = AtomicBool::new(false);
-static GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+static CURRENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static STATE: LazyLock<Mutex<BgState>> = LazyLock::new(|| Mutex::new(BgState::default()));
 
 struct GpuBgCache {
@@ -129,14 +129,15 @@ pub fn current_config() -> (bool, String, String) {
 
 pub fn set_enabled(enabled: bool) {
     ensure_loaded();
-    let path = if let Ok(mut st) = STATE.lock() {
-        st.enabled = enabled;
-        ENABLED_FAST.store(enabled && !st.path.is_empty(), Ordering::Relaxed);
+    let path = if let Ok(st) = STATE.lock() {
+        if st.enabled == enabled {
+            return;
+        }
         st.path.clone()
     } else {
-        String::new()
+        return;
     };
-    save_config(enabled, &path);
+    apply_config(enabled, path, true);
 }
 
 pub fn set_background_path(path: String) {
@@ -149,62 +150,90 @@ pub fn clear_background() {
     apply_config(false, String::new(), true);
 }
 
-fn apply_config(enabled: bool, path: String, persist: bool) {
-    let generation = GEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut st) = STATE.lock() {
-        st.enabled = enabled;
-        st.path = path.clone();
-        st.generation = generation;
-        st.frames = Arc::new(Vec::new());
-        st.total_duration = Duration::ZERO;
-        st.started_at = Instant::now();
-        if path.is_empty() {
-            st.loading = false;
-            st.status.clear();
-            ENABLED_FAST.store(false, Ordering::Relaxed);
-        } else {
-            st.loading = true;
-            st.status = "正在解码背景壁纸...".to_owned();
-            ENABLED_FAST.store(enabled, Ordering::Relaxed);
-        }
+impl BgState {
+    fn configure(&mut self, enabled: bool, path: &str) {
+        let loading = enabled && !path.is_empty();
+        *self = Self {
+            enabled,
+            path: path.to_owned(),
+            generation: self.generation.wrapping_add(1),
+            loading,
+            status: if loading {
+                "正在解码背景壁纸...".to_owned()
+            } else if path.is_empty() {
+                String::new()
+            } else {
+                "已停用".to_owned()
+            },
+            ..Self::default()
+        };
+        // The desktop control panel and the movie share the winit event loop.
+        // Once disabled, render_if_active returns before it can retire old handles.
+        GPU_CACHE.with_borrow_mut(|cache| {
+            cache.handles.clear();
+            cache.last_frame_idx = usize::MAX;
+        });
     }
+
+    fn finish_decode(&mut self, generation: u64, decoded: Result<Vec<DecodedFrame>, String>) {
+        if self.generation != generation || !self.loading {
+            return;
+        }
+        self.loading = false;
+        self.status = match decoded {
+            Ok(frames) if !frames.is_empty() => {
+                let count = frames.len();
+                self.total_duration = frames.iter().map(|f| f.delay).sum();
+                self.started_at = Instant::now();
+                self.frames = Arc::new(frames);
+                if count == 1 {
+                    "已就绪（静态壁纸）".to_owned()
+                } else {
+                    format!("已就绪（{count} 帧动态壁纸）")
+                }
+            }
+            Ok(_) => "解码失败：未找到有效图像帧".to_owned(),
+            Err(err) => format!("解码失败：{err}"),
+        };
+    }
+}
+
+fn apply_config(enabled: bool, path: String, persist: bool) {
+    let (generation, loading) = {
+        let Ok(mut st) = STATE.lock() else {
+            return;
+        };
+        st.configure(enabled, &path);
+        CURRENT_GENERATION.store(st.generation, Ordering::Release);
+        ENABLED_FAST.store(st.loading, Ordering::Relaxed);
+        (st.generation, st.loading)
+    };
     if persist {
         save_config(enabled, &path);
     }
-    if path.is_empty() {
+    if !loading {
         return;
     }
-    std::thread::Builder::new()
+    let spawn = std::thread::Builder::new()
         .name("aola-battle-bg-decode".to_owned())
         .spawn(move || {
-            let decoded = decode_background_frames(Path::new(&path));
-            if let Ok(mut st) = STATE.lock()
-                && st.generation == generation
-            {
-                st.loading = false;
-                match decoded {
-                    Ok(frames) if !frames.is_empty() => {
-                        let count = frames.len();
-                        let total: Duration = frames.iter().map(|f| f.delay).sum();
-                        st.total_duration = total;
-                        st.started_at = Instant::now();
-                        st.frames = Arc::new(frames);
-                        st.status = if count == 1 {
-                            "已就绪（静态壁纸）".to_owned()
-                        } else {
-                            format!("已就绪（{count} 帧动态壁纸）")
-                        };
-                    }
-                    Ok(_) => {
-                        st.status = "解码失败：未找到有效图像帧".to_owned();
-                    }
-                    Err(err) => {
-                        st.status = format!("解码失败：{err}");
-                    }
-                }
+            let decoded = decode_background_frames(Path::new(&path), generation);
+            if let Ok(mut st) = STATE.lock() {
+                st.finish_decode(generation, decoded);
             }
-        })
-        .ok();
+        });
+    if let Err(err) = spawn
+        && let Ok(mut st) = STATE.lock()
+    {
+        st.finish_decode(generation, Err(err.to_string()));
+    }
+}
+
+fn check_generation(generation: u64) -> Result<(), String> {
+    if CURRENT_GENERATION.load(Ordering::Acquire) != generation {
+        return Err("已取消".to_owned());
+    }
+    Ok(())
 }
 
 fn downscale_rgba(img: image::DynamicImage) -> (u32, u32, Vec<u8>) {
@@ -214,11 +243,12 @@ fn downscale_rgba(img: image::DynamicImage) -> (u32, u32, Vec<u8>) {
     } else {
         img
     };
-    let rgba = resized.to_rgba8();
+    let rgba = resized.into_rgba8();
     (rgba.width(), rgba.height(), rgba.into_raw())
 }
 
-fn decode_background_frames(path: &Path) -> Result<Vec<DecodedFrame>, String> {
+fn decode_background_frames(path: &Path, generation: u64) -> Result<Vec<DecodedFrame>, String> {
+    check_generation(generation)?;
     if path.is_dir() {
         let mut files: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(|e| e.to_string())?
@@ -233,6 +263,7 @@ fn decode_background_frames(path: &Path) -> Result<Vec<DecodedFrame>, String> {
         files.sort();
         let mut out = Vec::new();
         for f in files.into_iter().take(180) {
+            check_generation(generation)?;
             if let Ok(bytes) = std::fs::read(&f)
                 && let Ok(img) = image::load_from_memory(&bytes)
             {
@@ -255,7 +286,7 @@ fn decode_background_frames(path: &Path) -> Result<Vec<DecodedFrame>, String> {
         .unwrap_or_default();
 
     if ext == "gif" {
-        return decode_gif_via_windows(path);
+        return decode_gif_via_windows(path, generation);
     }
 
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -280,13 +311,17 @@ fn hash_path_and_len(path: &Path) -> u64 {
 }
 
 #[cfg(windows)]
-fn decode_gif_via_windows(path: &Path) -> Result<Vec<DecodedFrame>, String> {
+fn decode_gif_via_windows(path: &Path, generation: u64) -> Result<Vec<DecodedFrame>, String> {
     use std::os::windows::process::CommandExt;
     let cache_dir = cache_frames_root()
         .ok_or_else(|| "缺少本地缓存目录".to_owned())?
         .join(format!("{:016x}", hash_path_and_len(path)));
     let delays_file = cache_dir.join("delays.txt");
 
+    // Rapid disable/re-enable must not run two exporters in the same cache directory.
+    static EXPORT: Mutex<()> = Mutex::new(());
+    let guard = EXPORT.lock().map_err(|e| e.to_string())?;
+    check_generation(generation)?;
     if !delays_file.exists() {
         let _ = std::fs::create_dir_all(&cache_dir);
         let gif_escaped = path.to_string_lossy().replace('\'', "''");
@@ -322,6 +357,8 @@ fn decode_gif_via_windows(path: &Path) -> Result<Vec<DecodedFrame>, String> {
         }
     }
 
+    drop(guard);
+    check_generation(generation)?;
     let delays_str = std::fs::read_to_string(&delays_file).map_err(|e| e.to_string())?;
     let delays: Vec<u64> = delays_str
         .trim()
@@ -330,6 +367,7 @@ fn decode_gif_via_windows(path: &Path) -> Result<Vec<DecodedFrame>, String> {
         .collect();
     let mut frames = Vec::with_capacity(delays.len());
     for (i, ms) in delays.into_iter().enumerate() {
+        check_generation(generation)?;
         let fpath = cache_dir.join(format!("f_{i:04}.png"));
         if let Ok(bytes) = std::fs::read(&fpath)
             && let Ok(img) = image::load_from_memory(&bytes)
@@ -347,8 +385,98 @@ fn decode_gif_via_windows(path: &Path) -> Result<Vec<DecodedFrame>, String> {
 }
 
 #[cfg(not(windows))]
-fn decode_gif_via_windows(_path: &Path) -> Result<Vec<DecodedFrame>, String> {
+fn decode_gif_via_windows(_path: &Path, _generation: u64) -> Result<Vec<DecodedFrame>, String> {
     Err("仅支持 Windows GIF 动态壁纸".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestTexture;
+    impl ruffle_render::bitmap::BitmapHandleImpl for TestTexture {}
+
+    fn frame(value: u8) -> DecodedFrame {
+        DecodedFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![value; 4],
+            delay: Duration::from_millis(40),
+        }
+    }
+
+    #[test]
+    fn disabled_path_is_remembered_and_only_loaded_when_enabled() {
+        let mut st = BgState::default();
+        st.configure(false, "wallpaper.gif");
+        assert!(!st.loading);
+        assert_eq!(st.path, "wallpaper.gif");
+        let path = st.path.clone();
+        st.configure(true, &path);
+        assert!(st.loading);
+        st.finish_decode(st.generation, Ok(vec![frame(1), frame(2)]));
+        assert_eq!(st.total_duration, Duration::from_millis(80));
+        assert_eq!(st.frames.len(), 2);
+        assert!(!st.loading);
+    }
+
+    #[test]
+    fn disable_clear_and_replace_release_pixels_and_cached_textures() {
+        for (enabled, next_path) in [(false, "a.gif"), (false, ""), (true, "b.png")] {
+            let mut st = BgState::default();
+            st.configure(true, "a.gif");
+            st.finish_decode(st.generation, Ok(vec![frame(1), frame(2)]));
+            let pixels = Arc::downgrade(&st.frames);
+            let texture = Arc::new(TestTexture);
+            let weak = Arc::downgrade(&texture);
+            GPU_CACHE.with_borrow_mut(|cache| {
+                cache.generation = st.generation;
+                cache.handles = vec![Some(BitmapHandle(texture)); 2];
+                cache.last_frame_idx = 1;
+            });
+            st.configure(enabled, next_path);
+            assert!(pixels.upgrade().is_none());
+            assert!(weak.upgrade().is_none());
+            assert!(st.frames.is_empty());
+            assert_eq!(st.path, next_path);
+            assert_eq!(st.loading, enabled);
+            assert_eq!(st.total_duration, Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn late_decode_cannot_replace_the_current_background_or_its_status() {
+        let mut st = BgState::default();
+        st.configure(true, "a.gif");
+        let old = st.generation;
+        st.configure(false, "a.gif");
+        st.finish_decode(old, Ok(vec![frame(1)]));
+        assert!(st.frames.is_empty());
+        st.configure(true, "a.gif");
+        st.finish_decode(old, Err("obsolete".to_owned()));
+        assert!(st.loading);
+        st.finish_decode(st.generation, Ok(vec![frame(2)]));
+        st.finish_decode(old, Ok(vec![frame(1)]));
+        assert_eq!(st.frames[0].rgba, [2; 4]);
+    }
+
+    #[test]
+    fn cancelled_job_returns_before_accessing_the_path() {
+        let expired = CURRENT_GENERATION.load(Ordering::Acquire).wrapping_sub(1);
+        let result = decode_background_frames(Path::new("unused.png"), expired);
+        assert_eq!(result.err().as_deref(), Some("已取消"));
+    }
+
+    #[test]
+    fn small_rgba_background_reuses_decoded_pixels() {
+        let image = image::RgbaImage::from_raw(1, 1, vec![1, 2, 3, 4]).unwrap();
+        let original = image.as_raw().as_ptr();
+        let (w, h, pixels) = downscale_rgba(image::DynamicImage::ImageRgba8(image));
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(pixels.as_ptr(), original);
+        assert_eq!(pixels, [1, 2, 3, 4]);
+    }
 }
 
 /// Called from `MovieClip::render_self` on `backgroundLayer` inside Aola Star battle.

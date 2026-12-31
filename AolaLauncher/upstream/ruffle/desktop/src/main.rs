@@ -23,8 +23,6 @@ mod packet_lab;
 #[cfg(all(feature = "aola-native-memory-probe", not(feature = "tracy")))]
 mod aola_native_memory;
 mod aola_memory_governor;
-#[cfg(all(feature = "aola-native-memory-probe", not(feature = "tracy")))]
-mod aola_native_memory;
 mod custom_event;
 mod dbus;
 mod gui;
@@ -244,7 +242,6 @@ fn main() -> Result<(), Error> {
     };
 
     subscriber.init();
-    let _ = std::thread::Builder::new().name("aola-custom-appearance".into()).spawn(ruffle_core::aola_local_appearance::restore);
     let _ = std::thread::Builder::new()
         .name("aola-custom-appearance".into())
         .spawn(|| {
